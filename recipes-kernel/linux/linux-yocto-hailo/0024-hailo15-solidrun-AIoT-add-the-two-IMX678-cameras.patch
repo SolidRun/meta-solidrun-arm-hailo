@@ -1,0 +1,283 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: guillermo <guillermo.karsz@solid-run.com>
+Date: Tue, 15 Dec 2026 12:05:00 +0000
+Subject: [PATCH] hailo15-solidrun: AIoT: add the two IMX678 cameras
+
+J8 (camera 0) and J17 (camera 1) are IMX678 sensors behind the U25 I2C
+switch, channels 0 and 1, on CSI0 and CSI1. The SOM file's video chain
+gets a camera on CSI0.
+
+- Camera and audio 5 V (SOM expander line 4, CAM_AUD_PWR_EN): gpio-hog,
+  on at boot, as on the IIoT.
+- Camera 0: U25 ch0, csi-id 0, reset GPIO_5, CSI0.
+- Camera 1: U25 ch1, csi-id 1, reset GPIO_4, CSI1 + its video chain
+  copied from Hailo's two-camera SBC DT (hailo15-sbc.dts): video3/4
+  (ISP), video5, video50..53 (raw), video6 (MCM raw write).
+- csi-id is the media library sensor index (SENSOR_0 -> video0,
+  SENSOR_1 -> video3).
+
+The IIoT DT and the SOM file are not changed.
+---
+ arch/arm64/boot/dts/hailo/solidrun-aiot.dtsi | 228 ++++++++++++++++++-
+ 1 file changed, 227 insertions(+), 1 deletion(-)
+
+diff --git a/arch/arm64/boot/dts/hailo/solidrun-aiot.dtsi b/arch/arm64/boot/dts/hailo/solidrun-aiot.dtsi
+index 90b52d0e905f..2cec203775e4 100644
+--- a/arch/arm64/boot/dts/hailo/solidrun-aiot.dtsi
++++ b/arch/arm64/boot/dts/hailo/solidrun-aiot.dtsi
+@@ -52,7 +52,7 @@ audio_amp: audio-amplifier {
+     };
+ };
+ 
+-/* Hailo's example sensor on the SOM bus; AIoT cameras come in a later step */
++/* Hailo's example sensor on the SOM bus; the AIoT cameras are on U25 below */
+ /delete-node/ &sensor_0;
+ 
+ &pinctrl {
+@@ -135,6 +135,21 @@ lte_rst {
+         output-high;
+         line-name = "pca_12_LTE_RST#";
+     };
++
++    /*
++     * Camera and audio 5 V (U4 -> VDD_CAM_5V, both cameras and the codec):
++     * on at boot, so the cameras are powered when their drivers probe (the
++     * imx678 driver has no regulator handling). The camera resets (GPIO_4,
++     * GPIO_5) are low until the driver releases them, which gives the
++     * power-up order RST# low -> power on -> RST# high.
++     * To switch the cameras on later instead, remove this hog.
++     */
++    cam_aud_pwr {
++        gpio-hog;
++        gpios = <4 GPIO_ACTIVE_HIGH>;
++        output-high;
++        line-name = "pca_4_CAM_AUD_PWR_EN";
++    };
+ };
+ 
+ &i2c_1 {
+@@ -190,6 +205,27 @@ i2c_cam0: i2c@0 {
+             #address-cells = <1>;
+             #size-cells = <0>;
+             reg = <0>;
++
++            /*
++             * csi-id = media library sensor index: SENSOR_0, /dev/video0.
++             * Clock: the driver accepts only 24 MHz.
++             */
++            aiot_cam0: camera-sensor@1a {
++                compatible = "sony,imx678";
++                reg = <0x1a>;
++                clocks = <&sensor_clk>;
++                clock-names = "inclk";
++                clock-frequency = <24000000>;
++                csi-id = <0>;
++                reset-gpios = <&gpio0 5 GPIO_ACTIVE_HIGH>;
++                port {
++                    aiot_cam0_out: endpoint {
++                        data-lanes = <1 2 3 4>;
++                        remote-endpoint = <&csi2rx0_in_sensor>;
++                        link-frequencies = /bits/ 64 <891000000 1440000000 1782000000>;
++                    };
++                };
++            };
+         };
+ 
+         /* J17, camera 1 (CSI1) */
+@@ -197,6 +233,196 @@ i2c_cam1: i2c@1 {
+             #address-cells = <1>;
+             #size-cells = <0>;
+             reg = <1>;
++
++            /* csi-id = media library sensor index: SENSOR_1, /dev/video3 */
++            aiot_cam1: camera-sensor@1a {
++                compatible = "sony,imx678";
++                reg = <0x1a>;
++                clocks = <&sensor_clk>;
++                clock-names = "inclk";
++                clock-frequency = <24000000>;
++                csi-id = <1>;
++                reset-gpios = <&gpio0 4 GPIO_ACTIVE_HIGH>;
++                port {
++                    aiot_cam1_out: endpoint {
++                        data-lanes = <1 2 3 4>;
++                        remote-endpoint = <&csi2rx1_in_sensor>;
++                        link-frequencies = /bits/ 64 <891000000 1440000000 1782000000>;
++                    };
++                };
++            };
++        };
++    };
++};
++
++/* Camera 0 (J8): CSI0. The rest of the CSI0 video chain is in the SOM file. */
++&csi2rx0 {
++    status = "okay";
++    ports {
++        port@0 {
++            csi2rx0_in_sensor: endpoint {
++                remote-endpoint = <&aiot_cam0_out>;
++            };
++        };
++    };
++};
++
++/*
++ * Camera 1 (J17): CSI1 and its video chain, as on Hailo's two-camera SBC
++ * (hailo15-sbc.dts). Video nodes: video3 (ISP main path), video4 (ISP self
++ * path), video5 and video50..53 (raw), video6 (MCM raw write).
++ */
++&csi2rx1 {
++    status = "okay";
++    ports {
++        port@0 {
++            csi2rx1_in_sensor: endpoint {
++                remote-endpoint = <&aiot_cam1_out>;
++            };
++        };
++    };
++};
++
++&rxwrapper1 {
++    status = "okay";
++    ports {
++        port@0 {
++            rxwrapper1_in_mux: endpoint {
++                remote-endpoint = <&mux_out_rxwrapper1>;
++            };
++        };
++        port@1 {
++            rxwrapper_out_csi1_sX: endpoint {
++                remote-endpoint = <&vid5_in>;
++            };
++        };
++        port@2 {
++            rxwrapper_out_csi1_s0: endpoint {
++                remote-endpoint = <&vid50_in>;
++            };
++        };
++        port@3 {
++            rxwrapper_out_csi1_s1: endpoint {
++                remote-endpoint = <&vid51_in>;
++            };
++        };
++        port@4 {
++            rxwrapper_out_csi1_s2: endpoint {
++                remote-endpoint = <&vid52_in>;
++            };
++        };
++        port@5 {
++            rxwrapper_out_csi1_s3: endpoint {
++                remote-endpoint = <&vid53_in>;
++            };
++        };
++        port@6 {
++            rxwrapper1_out_isp: endpoint {
++                remote-endpoint = <&isp_in_rxwrapper1>;
++            };
++        };
++    };
++};
++
++&hailo_isp {
++    ports {
++        port@4 {
++            reg = <4>;
++            isp_out_s1_vid4: endpoint {
++                sink = <0>;
++                remote-endpoint = <&vid4_in>;
++            };
++        };
++        port@6 {
++            reg = <6>;
++            isp_out_s1_vid6: endpoint {
++                sink = <0>;
++                remote-endpoint = <&vid6_in>;
++            };
++        };
++        port@7 {
++            reg = <7>;
++            isp_out_s0_mcm_raw_wr: endpoint {
++                sink = <0>;
++                remote-endpoint = <&vid6_mcm_raw_wr_in>;
++            };
++        };
++    };
++};
++
++&hailo_vid_cap {
++    ports {
++        port@4 {
++            reg = <HAILO15_VID_GRP_SX_CSI1_ISP_MP>;
++            vid4_in: endpoint {
++                reg = <HAILO15_VID_GRP_SX_CSI1_ISP_MP>;
++                sink = <1>;
++                path = <HAILO15_VID_GRP_SX_CSI1_ISP_MP>;
++                remote-endpoint = <&isp_out_s1_vid4>;
++            };
++        };
++        port@7 {
++            reg = <HAILO15_VID_GRP_SX_CSI1_ISP_SP>;
++            vid6_in: endpoint {
++                reg = <HAILO15_VID_GRP_SX_CSI1_ISP_SP>;
++                sink = <1>;
++                path = <HAILO15_VID_GRP_SX_CSI1_ISP_SP>;
++                remote-endpoint = <&isp_out_s1_vid6>;
++            };
++        };
++        port@6 {
++            reg = <HAILO15_VID_GRP_MCM_RAW_WR>;
++            vid6_mcm_raw_wr_in: endpoint {
++                reg = <HAILO15_VID_GRP_MCM_RAW_WR>;
++                sink = <1>;
++                path = <HAILO15_VID_GRP_MCM_RAW_WR>;
++                remote-endpoint = <&isp_out_s0_mcm_raw_wr>;
++            };
++        };
++        port@5 {
++            reg = <HAILO15_VID_GRP_SX_CSI1_P2A>;
++            vid5_in: endpoint {
++                reg = <HAILO15_VID_GRP_SX_CSI1_P2A>;
++                sink = <1>;
++                path = <HAILO15_VID_GRP_SX_CSI1_P2A>;
++                remote-endpoint = <&rxwrapper_out_csi1_sX>;
++            };
++        };
++        port@50 {
++            reg = <HAILO15_VID_GRP_S0_CSI1_P2A>;
++            vid50_in: endpoint {
++                reg = <HAILO15_VID_GRP_S0_CSI1_P2A>;
++                sink = <1>;
++                path = <HAILO15_VID_GRP_S0_CSI1_P2A>;
++                remote-endpoint = <&rxwrapper_out_csi1_s0>;
++            };
++        };
++        port@51 {
++            reg = <HAILO15_VID_GRP_S1_CSI1_P2A>;
++            vid51_in: endpoint {
++                reg = <HAILO15_VID_GRP_S1_CSI1_P2A>;
++                sink = <1>;
++                path = <HAILO15_VID_GRP_S1_CSI1_P2A>;
++                remote-endpoint = <&rxwrapper_out_csi1_s1>;
++            };
++        };
++        port@52 {
++            reg = <HAILO15_VID_GRP_S2_CSI1_P2A>;
++            vid52_in: endpoint {
++                reg = <HAILO15_VID_GRP_S2_CSI1_P2A>;
++                sink = <1>;
++                path = <HAILO15_VID_GRP_S2_CSI1_P2A>;
++                remote-endpoint = <&rxwrapper_out_csi1_s2>;
++            };
++        };
++        port@53 {
++            reg = <HAILO15_VID_GRP_S3_CSI1_P2A>;
++            vid53_in: endpoint {
++                reg = <HAILO15_VID_GRP_S3_CSI1_P2A>;
++                sink = <1>;
++                path = <HAILO15_VID_GRP_S3_CSI1_P2A>;
++                remote-endpoint = <&rxwrapper_out_csi1_s3>;
++            };
+         };
+     };
+ };

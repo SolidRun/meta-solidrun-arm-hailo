@@ -1,0 +1,62 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: guillermo <guillermo.karsz@solid-run.com>
+Date: Mon, 14 Dec 2026 14:30:00 +0000
+Subject: [PATCH] sensor_registry: use the sensor's DT csi-id as its sensor
+ index
+
+With two sensors behind an I2C mux (SolidSense AIoT: J8 and J17 on U25),
+the bus number can't tell sensor 0 from sensor 1, and 0001 only finds
+sensor 0 (whichever sensor is listed first).
+
+Read the sensor's device tree csi-id (sysfs .../device/of_node/csi-id,
+big-endian u32) and use it as the sensor index: csi-id 0 -> sensor 0
+(/dev/video0), csi-id 1 -> sensor 1 (/dev/video3). A sensor without a
+csi-id keeps the 0001 rule (first found = sensor 0).
+
+HummingBoard IIoT: its single IMX678 has csi-id 0, so it is sensor 0 as
+before.
+---
+ .../isp/sensor_registry/sensor_registry.cpp   | 23 +++++++++++++++++--
+ 1 file changed, 21 insertions(+), 2 deletions(-)
+
+diff --git a/hailo-media-library/media_library/src/isp/sensor_registry/sensor_registry.cpp b/hailo-media-library/media_library/src/isp/sensor_registry/sensor_registry.cpp
+index 3792ceb..772bcd5 100644
+--- a/hailo-media-library/media_library/src/isp/sensor_registry/sensor_registry.cpp
++++ b/hailo-media-library/media_library/src/isp/sensor_registry/sensor_registry.cpp
+@@ -37,6 +37,21 @@ std::optional<SensorCapabilities> SensorRegistry::get_sensor_capabilities(Sensor
+     return std::nullopt;
+ }
+ 
++// Sensor index from the sensor's device tree node: "csi-id" (big-endian u32),
++// the same number the kernel uses for the sensor's CSI port. Empty if the
++// node has no csi-id (or the file can't be read).
++static std::optional<size_t> read_sensor_csi_id(const std::filesystem::path &subdev_sysfs_path)
++{
++    cloexec::ifstream csi_id_file(subdev_sysfs_path / "device" / "of_node" / "csi-id");
++    unsigned char value[4];
++    if (!csi_id_file.read(reinterpret_cast<char *>(value), sizeof(value)))
++    {
++        return std::nullopt;
++    }
++    return (static_cast<size_t>(value[0]) << 24) | (static_cast<size_t>(value[1]) << 16) |
++           (static_cast<size_t>(value[2]) << 8) | static_cast<size_t>(value[3]);
++}
++
+ std::optional<SensorRegistry::SensorDeviceInfo> SensorRegistry::get_sensor_device_info(size_t sensor_index) const
+ {
+     for (const auto &entry : std::filesystem::directory_iterator("/sys/class/video4linux/"))
+@@ -60,8 +75,12 @@ std::optional<SensorRegistry::SensorDeviceInfo> SensorRegistry::get_sensor_devic
+                         int bus = std::stoi(matches[1].str());
+                         std::string address = matches[2].str();
+ 
+-                        // accept first found sensor as sensor 0 (i2c bus may be non-zero via mux)
+-                        if (sensor_index == 0)
++                        // The sensor's DT csi-id is its index (sensor on CSI1 = sensor 1).
++                        // Without a csi-id: the first sensor found is sensor 0, as before.
++                        auto csi_id = read_sensor_csi_id(entry.path());
++                        bool index_matches =
++                            csi_id.has_value() ? (csi_id.value() == sensor_index) : (sensor_index == 0);
++                        if (index_matches)
+                         {
+                             std::string subdevice_path = "/dev/" + entry.path().filename().string();
+                             return SensorDeviceInfo{sensor_type, bus, address, subdevice_path};
