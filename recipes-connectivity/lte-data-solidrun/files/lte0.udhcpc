@@ -1,0 +1,40 @@
+#!/bin/sh
+# udhcpc script for lte0 (SolidSense AIoT LTE), used by /etc/init.d/lte-data.
+# Differences from the default script:
+# - the default route gets metric 100, so the Wi-Fi route from ConnMan
+#   (metric 0) stays first while Wi-Fi is up;
+# - /etc/resolv.conf lists ConnMan's DNS proxy (127.0.0.1) first, then the
+#   LTE DNS servers. While Wi-Fi is up ConnMan answers. With no Wi-Fi it
+#   has no server and answers SERVFAIL at once, and the resolver goes on
+#   to the LTE servers. ConnMan writes its own file (/run/connman/
+#   resolv.conf); /etc/resolv.conf is otherwise empty (= 127.0.0.1).
+
+RESOLV_CONF=/etc/resolv.conf
+METRIC=100
+
+case "$1" in
+deconfig)
+	/sbin/ip -4 addr flush dev "$interface"
+	/sbin/ip link set dev "$interface" up
+	: > "$RESOLV_CONF"
+	;;
+bound|renew)
+	[ "$1" = bound ] && /sbin/ip -4 addr flush dev "$interface"
+	/sbin/ip addr add "$ip/$mask" broadcast + dev "$interface" 2>/dev/null
+	while /sbin/ip route del default dev "$interface" 2>/dev/null; do
+		:
+	done
+	for r in $router; do
+		/sbin/ip route add default via "$r" dev "$interface" metric $METRIC
+		break
+	done
+	{
+		echo "nameserver 127.0.0.1"
+		for d in $dns; do
+			echo "nameserver $d"
+		done
+	} > "$RESOLV_CONF"
+	;;
+esac
+
+exit 0
