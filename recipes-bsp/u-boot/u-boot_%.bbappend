@@ -32,6 +32,7 @@ SRC_URI:append = " \
     file://0029-bootmenu-start-SWUpdate-when-the-SCU-remote-update-flag-is-set.patch \
     file://0030-hailo15-solidrun-restore-the-mmc2_boot-SPL-source-and-tidy-the-SWUpdate-env.patch \
     file://0031-hailo15-solidrun-make-the-EEPROM-based-fitImage-configuration-selection-optional.patch \
+    file://0032-hailo15-solidrun-select-the-kernel-DT-from-the-carrier-EEPROM.patch \
 "
 
 # EEPROM-based fitImage configuration selection (U-Boot patch 0031), on by default, see the machine conf.

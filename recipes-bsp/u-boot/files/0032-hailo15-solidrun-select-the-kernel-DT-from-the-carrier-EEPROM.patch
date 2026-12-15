@@ -1,0 +1,520 @@
+From: guillermo <guillermo.karsz@solid-run.com>
+Date: Mon, 14 Dec 2026 12:00:00 +0000
+Subject: [PATCH] hailo15-solidrun: select the kernel DT from the carrier
+ EEPROM
+
+The SolidSense AIoT carrier needs its own kernel DT; the HummingBoard
+IIoT keeps the fitImage default. On a SOM rev 1.1, read the carrier
+EEPROM on every boot and choose the kernel fitImage configuration
+(fit_image_conf) from its part number (TLV 0x22).
+
+SOM rev 1.0: unchanged. set_fit_image_configurations() first asks
+get_som_rev() (unchanged); for rev 1.0 the original code runs as
+before (fit_image_conf kept if set, else the rev 1.0 overlay
+configuration). Carrier detection runs only on rev 1.1.
+
+Detection (SOM rev 1.1):
+- The carrier EEPROM (@0x57) is read on I2C1 (AIoT, AT24C02D) and, only
+  if that read fails, on I2C2 (IIoT). On the AIoT, I2C2's pins are flash
+  card lines, so they are not touched while I2C1 works. Both buses use
+  the same DesignWare driver and timeouts; a failed read prints the bus,
+  the error and the time it took. The bus is used directly (same two
+  messages as dm_i2c_read()): through U-Boot's at24 node on I2C2 every
+  error would read -ENODEV.
+- I2C1 is disabled in U-Boot's DT, which lives in qSPI
+  (u-boot.dtb.signed). Instead of changing the qSPI, its node is bound
+  to its driver at runtime, on this path only.
+- Read-only: a random read from offset 0; the EEPROM is never written.
+- The TLV parser (carrier_tlv.c) checks the "TlvInfo" header, version,
+  total length against the EEPROM size, every entry length, the CRC
+  entry (last, length 4) and the CRC-32, and the part number length. It
+  has no U-Boot dependencies so it can be tested on a PC.
+- Carrier table (carrier_tlv.c), part number prefix, checked in order:
+  SRHBAIOT -> AIoT DT, SRHBIIOT -> fitImage default (IIoT DT).
+- Anything else (read error, bad TLV or CRC, unknown part number) means
+  the default, with a WARNING when an EEPROM answered but its content is
+  not usable or not known. A blank EEPROM (no TlvInfo header) is
+  reported without a warning.
+
+Environment (SOM rev 1.1):
+- A non-empty fit_image_conf that is not the value detection set
+  stays as the user's override.
+- Otherwise fit_image_conf and fit_image_conf_auto are both set to the
+  result (or both deleted for the fitImage default), in RAM only. If
+  the environment is saved (saveenv, auto_uboot_update), the two still
+  match on the next boot and detection runs again, so the value never
+  follows the SOM to another carrier.
+- One "Carrier:" line per boot says what was found and whether the
+  value came from detection or from the user's override.
+
+The !SOLIDRUN_EEPROM_DTS (static configuration) path is unchanged.
+---
+ board/hailo/hailo15-solidrun/Makefile         |   3 +-
+ board/hailo/hailo15-solidrun/carrier_tlv.c    | 155 ++++++++++++++
+ board/hailo/hailo15-solidrun/carrier_tlv.h    |  71 +++++++
+ .../hailo/hailo15-solidrun/hailo15_solidrun.c | 189 ++++++++++++++++++
+ 4 files changed, 417 insertions(+), 1 deletion(-)
+ create mode 100644 board/hailo/hailo15-solidrun/carrier_tlv.c
+ create mode 100644 board/hailo/hailo15-solidrun/carrier_tlv.h
+
+diff --git a/board/hailo/hailo15-solidrun/Makefile b/board/hailo/hailo15-solidrun/Makefile
+index a4a927ab73..da08fe5de1 100644
+--- a/board/hailo/hailo15-solidrun/Makefile
++++ b/board/hailo/hailo15-solidrun/Makefile
+@@ -1,3 +1,4 @@
+ # SPDX-License-Identifier: GPL-2.0
+ 
+-obj-$(CONFIG_TARGET_HAILO15_SOLIDRUN) += hailo15_solidrun.o
+\ No newline at end of file
++obj-$(CONFIG_TARGET_HAILO15_SOLIDRUN) += hailo15_solidrun.o
++obj-$(CONFIG_SOLIDRUN_EEPROM_DTS) += carrier_tlv.o
+diff --git a/board/hailo/hailo15-solidrun/carrier_tlv.c b/board/hailo/hailo15-solidrun/carrier_tlv.c
+new file mode 100644
+index 0000000000..db60d1c478
+--- /dev/null
++++ b/board/hailo/hailo15-solidrun/carrier_tlv.c
+@@ -0,0 +1,155 @@
++// SPDX-License-Identifier: GPL-2.0+
++/*
++ * Read-only parser for the ONIE TlvInfo carrier EEPROM.
++ *
++ * Layout: "TlvInfo\0" (8 bytes), version (1 byte, = 1), total length of
++ * the entries (2 bytes, big-endian), then entries of type (1 byte),
++ * length (1 byte) and value. The last entry is the CRC (type 0xFE,
++ * length 4): CRC-32 over everything before its value, big-endian.
++ *
++ * Every length is checked against the buffer before it is used, so a
++ * corrupt or blank EEPROM can never make the parser read past buf.
++ */
++#ifdef CARRIER_TLV_HOST_TEST
++#include <string.h>
++#include <zlib.h>
++#else
++#include <linux/string.h>
++#include <u-boot/crc.h>
++#endif
++
++#include "carrier_tlv.h"
++
++#define TLV_SIGNATURE		"TlvInfo"	/* 8 bytes with the NUL */
++#define TLV_VERSION		0x01
++#define TLV_HEADER_SIZE		11
++#define TLV_CODE_PART_NUMBER	0x22
++#define TLV_CODE_CRC_32		0xFE
++#define TLV_CRC_SIZE		4
++
++int carrier_tlv_get_pn(const uint8_t *buf, size_t size, char *pn,
++		       size_t pn_size)
++{
++	int pn_status = CTLV_ERR_NO_PN;
++	size_t total, end, pos;
++	uint32_t stored, calc;
++	size_t i;
++
++	if (!pn || !pn_size)
++		return CTLV_ERR_PN_LEN;
++	pn[0] = '\0';
++
++	if (!buf || size < TLV_HEADER_SIZE)
++		return CTLV_ERR_SHORT;
++
++	if (memcmp(buf, TLV_SIGNATURE, sizeof(TLV_SIGNATURE)) != 0 ||
++	    buf[8] != TLV_VERSION)
++		return CTLV_ERR_HEADER;
++
++	total = ((size_t)buf[9] << 8) | buf[10];
++	if (total > size - TLV_HEADER_SIZE)
++		return CTLV_ERR_LENGTH;
++	end = TLV_HEADER_SIZE + total;
++
++	pos = TLV_HEADER_SIZE;
++	for (;;) {
++		uint8_t type, len;
++
++		if (pos >= end)
++			return CTLV_ERR_NO_CRC;	/* walked off the end, no CRC */
++		if (end - pos < 2)
++			return CTLV_ERR_ENTRY;	/* no room for type + length */
++
++		type = buf[pos];
++		len = buf[pos + 1];
++		if (len > end - pos - 2)
++			return CTLV_ERR_ENTRY;	/* value runs past the end */
++
++		if (type == TLV_CODE_CRC_32) {
++			if (len != TLV_CRC_SIZE || pos + 2 + len != end)
++				return CTLV_ERR_NO_CRC;
++			break;			/* pos = CRC entry */
++		}
++
++		if (type == TLV_CODE_PART_NUMBER &&
++		    pn_status == CTLV_ERR_NO_PN) {
++			if (len >= pn_size) {
++				pn_status = CTLV_ERR_PN_LEN;
++			} else {
++				for (i = 0; i < len; i++) {
++					uint8_t c = buf[pos + 2 + i];
++
++					pn[i] = (c >= 0x20 && c < 0x7f) ? c : '?';
++				}
++				pn[len] = '\0';
++				pn_status = CTLV_OK;
++			}
++		}
++
++		pos += 2 + len;
++	}
++
++	stored = ((uint32_t)buf[pos + 2] << 24) | ((uint32_t)buf[pos + 3] << 16) |
++		 ((uint32_t)buf[pos + 4] << 8) | buf[pos + 5];
++	/* CRC covers the header and all entries up to the CRC value */
++	calc = (uint32_t)crc32(0, buf, pos + 2);
++	if (calc != stored)
++		return CTLV_ERR_CRC;
++
++	return pn_status;
++}
++
++const char *carrier_tlv_strerror(int status)
++{
++	switch (status) {
++	case CTLV_OK:		return "ok";
++	case CTLV_ERR_SHORT:	return "buffer too short";
++	case CTLV_ERR_HEADER:	return "no TlvInfo header (blank?)";
++	case CTLV_ERR_LENGTH:	return "TLV length larger than EEPROM";
++	case CTLV_ERR_ENTRY:	return "TLV entry out of bounds";
++	case CTLV_ERR_NO_CRC:	return "no valid CRC entry";
++	case CTLV_ERR_CRC:	return "CRC bad";
++	case CTLV_ERR_NO_PN:	return "no part number (0x22)";
++	case CTLV_ERR_PN_LEN:	return "part number too long";
++	default:		return "unknown error";
++	}
++}
++
++int carrier_tlv_has_prefix(const char *pn, const char *prefix)
++{
++	size_t n = strlen(prefix);
++
++	return strlen(pn) >= n && strncmp(pn, prefix, n) == 0;
++}
++
++/*
++ * Known carriers. Matched on the part number prefix only (no length or
++ * character-set assumption: "SRHBIIOTIV11/0" has a '/'). The prefix
++ * leaves out the revision, so IV11, IV11/0 and a future IV12 all match.
++ * If a revision ever needs its own DT, put the longer prefix first.
++ * Add a row for each new carrier. fit_conf NULL = the fitImage's
++ * default configuration (the IIoT DT).
++ */
++static const struct carrier_info carrier_table[] = {
++	{ "SRHBAIOT", "aiot", "#conf-hailo_hailo15-solidrun-aiot.dtb" },
++	{ "SRHBIIOT", "iiot", NULL },	/* carrier EEPROM on I2C2 */
++};
++
++const struct carrier_info *carrier_lookup(const char *pn)
++{
++	size_t i;
++
++	for (i = 0; i < sizeof(carrier_table) / sizeof(carrier_table[0]); i++)
++		if (carrier_tlv_has_prefix(pn, carrier_table[i].prefix))
++			return &carrier_table[i];
++	return NULL;
++}
++
++int carrier_conf_is_user(const char *conf, const char *auto_conf)
++{
++	if (!conf || !conf[0])
++		return 0;	/* not set, or set empty (fw_setenv with no value) */
++	if (auto_conf && strcmp(conf, auto_conf) == 0)
++		return 0;	/* set by detection, then saved */
++	return 1;
++}
+diff --git a/board/hailo/hailo15-solidrun/carrier_tlv.h b/board/hailo/hailo15-solidrun/carrier_tlv.h
+new file mode 100644
+index 0000000000..3832961db3
+--- /dev/null
++++ b/board/hailo/hailo15-solidrun/carrier_tlv.h
+@@ -0,0 +1,71 @@
++/* SPDX-License-Identifier: GPL-2.0+ */
++/*
++ * Read-only parser for the ONIE TlvInfo carrier EEPROM.
++ * Kept free of U-Boot internals so it can be tested on a PC
++ * (build with -DCARRIER_TLV_HOST_TEST).
++ */
++#ifndef __CARRIER_TLV_H
++#define __CARRIER_TLV_H
++
++#ifdef CARRIER_TLV_HOST_TEST
++#include <stddef.h>
++#include <stdint.h>
++#else
++#include <linux/types.h>
++#endif
++
++/* Longest part number (TLV 0x22) we accept, plus the terminating NUL */
++#define CARRIER_TLV_PN_MAX	32
++
++enum carrier_tlv_status {
++	CTLV_OK = 0,
++	CTLV_ERR_SHORT,		/* buffer smaller than the 11-byte header */
++	CTLV_ERR_HEADER,	/* no "TlvInfo" signature or version != 1 (blank EEPROM) */
++	CTLV_ERR_LENGTH,	/* total length larger than the EEPROM */
++	CTLV_ERR_ENTRY,		/* an entry runs past the total length */
++	CTLV_ERR_NO_CRC,	/* no CRC entry, CRC entry not last, or its length != 4 */
++	CTLV_ERR_CRC,		/* CRC mismatch */
++	CTLV_ERR_NO_PN,		/* no part number (0x22) entry */
++	CTLV_ERR_PN_LEN,	/* part number longer than CARRIER_TLV_PN_MAX - 1 */
++};
++
++/*
++ * Validate the TLV image in buf[0..size) and copy the part number (0x22)
++ * into pn as a NUL-terminated string (non-printable bytes become '?').
++ * pn is filled whenever a well-formed 0x22 entry was found, even if a
++ * later check (for example the CRC) fails, so the caller can print it.
++ * Returns CTLV_OK only if the header, every length and the CRC are good
++ * and a part number was found.
++ */
++int carrier_tlv_get_pn(const uint8_t *buf, size_t size, char *pn,
++		       size_t pn_size);
++
++/* Short text for a carrier_tlv_status value */
++const char *carrier_tlv_strerror(int status);
++
++/* 1 if pn starts with prefix (exact, case-sensitive), else 0 */
++int carrier_tlv_has_prefix(const char *pn, const char *prefix);
++
++/* One known carrier: part number prefix -> kernel fitImage configuration */
++struct carrier_info {
++	const char *prefix;	/* start of TLV 0x22, without the revision */
++	const char *name;	/* short name for the log */
++	const char *fit_conf;	/* bootm configuration, "#conf-...", or NULL
++				 * for the fitImage's default configuration */
++};
++
++/*
++ * Find the carrier whose prefix pn starts with. The table is checked in
++ * order, so a longer, more specific prefix must come before a shorter
++ * one. Returns NULL for an unknown part number.
++ */
++const struct carrier_info *carrier_lookup(const char *pn);
++
++/*
++ * 1 if fit_image_conf (conf) is the user's own override: set, not
++ * empty, and not the value detection set (fit_image_conf_auto). Either
++ * may be NULL (variable not set).
++ */
++int carrier_conf_is_user(const char *conf, const char *auto_conf);
++
++#endif /* __CARRIER_TLV_H */
+diff --git a/board/hailo/hailo15-solidrun/hailo15_solidrun.c b/board/hailo/hailo15-solidrun/hailo15_solidrun.c
+index b60d606d3c..e0f97a6f17 100644
+--- a/board/hailo/hailo15-solidrun/hailo15_solidrun.c
++++ b/board/hailo/hailo15-solidrun/hailo15_solidrun.c
+@@ -1,9 +1,13 @@
+ #include <common.h>
++#include <dm/lists.h>
+ #include <dm/uclass.h>
+ #include <env.h>
++#include <i2c.h>
+ #include <linux/err.h>
+ #include <tlv_eeprom.h>
+ 
++#include "carrier_tlv.h"
++
+ // SKU example: SRHA15HWB1D04GE064V10|0/0
+ #define CARRIER_SKU_MAX_SIZE 30
+ #define FIT_CONF_ENV "fit_image_conf"
+@@ -150,8 +154,193 @@ int get_som_rev(void)
+ }
+ #endif /* CONFIG_SOLIDRUN_EEPROM_DTS */
+ 
++#ifdef CONFIG_SOLIDRUN_EEPROM_DTS
++/*
++ * Carrier detection, SOM rev 1.1 only (see set_fit_image_configurations()):
++ * read the carrier EEPROM (256 bytes, 1-byte offsets, @0x57) on I2C1
++ * (AIoT, AT24C02D) and, only if that read fails, on I2C2 (IIoT).
++ * Read-only: the EEPROM is never written. Runs on every boot. The part
++ * number (TLV 0x22) is looked up in the carrier table in carrier_tlv.c.
++ * Anything else (no I2C node, stuck bus, NACK, read error, bad TLV or
++ * CRC, unknown part number) means "default". The I2C driver times out
++ * on a stuck bus, so this cannot hang the boot.
++ *
++ * TODO(BSP 1.13): I2C1 is disabled in U-Boot's DT (qSPI,
++ * u-boot.dtb.signed). Bound here at runtime to avoid a qSPI change on
++ * 1.12.1. Enable it in the DT when the qSPI is reflashed for 1.13.
++ */
++#define CARRIER_I2C_PATH	"/i2c@105000"	/* I2C1, disabled in U-Boot's DT */
++#define CARRIER_I2C2_PATH	"/i2c@106000"	/* I2C2, enabled in U-Boot's DT */
++#define CARRIER_EEPROM_ADDR	0x57
++#define CARRIER_EEPROM_SIZE	256
++/* Set together with fit_image_conf when detection chose it */
++#define FIT_CONF_AUTO_ENV	"fit_image_conf_auto"
++
++/*
++ * The I2C bus at path. A bus that is disabled in U-Boot's DT (I2C1) has
++ * no device yet: it is bound here, so only this code path uses it.
++ */
++static int carrier_i2c_bus(const char *path, struct udevice **bus)
++{
++	int node, ret;
++
++	node = fdt_path_offset(gd->fdt_blob, path);
++	if (node < 0)
++		return -ENODEV;
++
++	ret = uclass_get_device_by_of_offset(UCLASS_I2C, node, bus);
++	if (ret != -ENODEV)
++		return ret;
++
++	ret = lists_bind_fdt(gd->dm_root, offset_to_ofnode(node), NULL, NULL,
++			     false);
++	if (ret)
++		return ret;
++	return uclass_get_device_by_of_offset(UCLASS_I2C, node, bus);
++}
++
++/*
++ * Read len bytes from offset 0 of the EEPROM at 0x57 on the I2C bus at
++ * path: one write of the 1-byte offset (sets the address pointer), then
++ * a read - the same two messages dm_i2c_read() sends. The bus is used
++ * directly, not through a chip device: on I2C2, U-Boot's DT has an at24
++ * node at 0x57 whose probe would turn every error into -ENODEV and hide
++ * the reason. Same DesignWare driver and timeouts on both buses.
++ */
++static int carrier_eeprom_read(const char *path, u8 *buf, int len)
++{
++	u8 offset = 0;
++	struct i2c_msg msg[2] = {
++		{ .addr = CARRIER_EEPROM_ADDR, .flags = 0, .len = 1,
++		  .buf = &offset },
++		{ .addr = CARRIER_EEPROM_ADDR, .flags = I2C_M_RD, .len = len,
++		  .buf = buf },
++	};
++	struct dm_i2c_ops *ops;
++	struct udevice *bus;
++	int ret;
++
++	ret = carrier_i2c_bus(path, &bus);
++	if (ret)
++		return ret;
++
++	ops = i2c_get_ops(bus);
++	if (!ops->xfer)
++		return -ENOSYS;
++	return ops->xfer(bus, msg, ARRAY_SIZE(msg));
++}
++
++/*
++ * Find, read and check the carrier EEPROM and look the part number up
++ * in the carrier table (carrier_tlv.c). I2C1 first; I2C2 only if the
++ * I2C1 read fails, so on the AIoT (whose I2C2 pins are flash card lines:
++ * FLASH_TRIG2, FLASH_TOR/TX) I2C2 is never touched while I2C1 works.
++ * Prints what it found (continues the "Carrier: " line) and returns the
++ * carrier, or NULL for the default.
++ */
++static const struct carrier_info *carrier_detect(void)
++{
++	u8 buf[CARRIER_EEPROM_SIZE];
++	char pn[CARRIER_TLV_PN_MAX];
++	const struct carrier_info *carrier;
++	const char *bus = "i2c1";
++	ulong start;
++	int ret;
++
++	start = get_timer(0);
++	ret = carrier_eeprom_read(CARRIER_I2C_PATH, buf, sizeof(buf));
++	if (ret) {
++		printf("i2c1@0x%02x read failed (%d, %lu ms); ",
++		       CARRIER_EEPROM_ADDR, ret, get_timer(start));
++		bus = "i2c2";
++		start = get_timer(0);
++		ret = carrier_eeprom_read(CARRIER_I2C2_PATH, buf, sizeof(buf));
++		if (ret) {
++			printf("i2c2@0x%02x read failed (%d, %lu ms) -> default",
++			       CARRIER_EEPROM_ADDR, ret, get_timer(start));
++			return NULL;
++		}
++	}
++
++	printf("%s@0x%02x: ", bus, CARRIER_EEPROM_ADDR);
++
++	ret = carrier_tlv_get_pn(buf, sizeof(buf), pn, sizeof(pn));
++	if (ret == CTLV_ERR_HEADER) {
++		/* Blank EEPROM: normal on older IIoT boards, not a warning */
++		printf("%s -> default", carrier_tlv_strerror(ret));
++		return NULL;
++	}
++	if (ret != CTLV_OK) {
++		if (pn[0])
++			printf("WARNING: part number %s, %s -> default", pn,
++			       carrier_tlv_strerror(ret));
++		else
++			printf("WARNING: %s -> default",
++			       carrier_tlv_strerror(ret));
++		return NULL;
++	}
++
++	carrier = carrier_lookup(pn);
++	if (!carrier) {
++		printf("WARNING: unknown part number %s, CRC ok -> default", pn);
++		return NULL;
++	}
++
++	printf("part number %s, CRC ok -> %s", pn, carrier->name);
++	return carrier;
++}
++
++/*
++ * SOM rev 1.1: set fit_image_conf (the kernel fitImage configuration
++ * bootm uses) on every boot, in RAM only:
++ * - User override: a non-empty fit_image_conf that is not the value
++ *   detection set (fit_image_conf_auto). It is kept as it is.
++ * - Otherwise the carrier decides: its fit_conf, or the fitImage
++ *   default (IIoT DT) for the IIoT, an unknown carrier or no carrier
++ *   EEPROM. fit_image_conf and fit_image_conf_auto are both set to the
++ *   result, or both deleted for the default. If the environment gets
++ *   saved (saveenv, auto_uboot_update), the two still match on the next
++ *   boot, so the value counts as detected and is chosen again: it never
++ *   follows the SOM to another carrier.
++ */
++static void carrier_select(void)
++{
++	const char *conf = env_get(FIT_CONF_ENV);
++	const char *auto_conf = env_get(FIT_CONF_AUTO_ENV);
++	const struct carrier_info *carrier;
++	const char *new_conf;
++	bool user;
++
++	/* Decided before anything below changes the environment */
++	user = carrier_conf_is_user(conf, auto_conf);
++
++	printf("Carrier: ");
++	carrier = carrier_detect();
++	new_conf = carrier ? carrier->fit_conf : NULL;
++
++	if (user) {
++		printf("; override (user) -> using %s\n", conf);
++		return;
++	}
++	printf("; detected -> using %s\n",
++	       new_conf ? new_conf : "fitImage default");
++
++	/* NULL deletes the variable */
++	env_set(FIT_CONF_ENV, new_conf);
++	env_set(FIT_CONF_AUTO_ENV, new_conf);
++}
++#endif /* CONFIG_SOLIDRUN_EEPROM_DTS */
++
+ void set_fit_image_configurations(void)
+ {
++#ifdef CONFIG_SOLIDRUN_EEPROM_DTS
++    /* SOM rev 1.1: carrier detection. SOM rev 1.0: the code below, unchanged. */
++    if (get_som_rev() != 10)
++    {
++        carrier_select();
++        return;
++    }
++#endif
+     char *fit_conf = env_get(FIT_CONF_ENV);
+     if (fit_conf != NULL)
+     {
