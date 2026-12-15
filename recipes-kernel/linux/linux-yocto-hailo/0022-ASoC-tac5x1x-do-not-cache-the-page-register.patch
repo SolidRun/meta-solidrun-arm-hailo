@@ -1,0 +1,53 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: guillermo <guillermo.karsz@solid-run.com>
+Date: Tue, 15 Dec 2026 11:00:00 +0000
+Subject: [PATCH] ASoC: tac5x1x: do not cache the page register
+
+The regmap pages through register 0x00, which sits at offset 0 of every
+page, and it was cached like any other register. That breaks in two ways:
+
+- regcache_sync() switches pages with the cache bypassed. After the sync
+  in runtime resume, which runs at every stream start after the 3 s
+  autosuspend, the chip is left on the last page synced while the cached
+  page register still holds the old page. Every later access to a page 0
+  register lands on another page: the wake-up, the DAC/ADC power and the
+  channel enables never reach the chip, so playback is silent and
+  capture records zeros.
+- Each page's offset 0 is the same physical register, so reading the
+  regmap debugfs "registers" file caches the current page number as the
+  value of every page's register 0. The next sync writes those stale
+  values back with no page switch, moves the chip to another page in the
+  middle of a block, and writes registers on the wrong page (seen on the
+  SolidSense AIoT: the chip was left on page 0xfd after every sync).
+
+Mark the page register volatile. It is then never cached or synced, and
+regmap reads the chip's real page before every page switch, at probe,
+stream start, resume and in debugfs alike. Upstream regmap fixed the
+first problem in 6.7 with commit 0ec7731655de ("regmap: Ensure range
+selector registers are updated after cache sync"); our 5.15.32 kernel
+does not have it.
+---
+ sound/soc/codecs/tac5x1x-i2c.c | 10 ++++++++++
+ 1 file changed, 10 insertions(+)
+
+diff --git a/sound/soc/codecs/tac5x1x-i2c.c b/sound/soc/codecs/tac5x1x-i2c.c
+index 2063ba3f19af..1950281241c7 100644
+--- a/sound/soc/codecs/tac5x1x-i2c.c
++++ b/sound/soc/codecs/tac5x1x-i2c.c
+@@ -239,6 +239,16 @@ static bool tac5x1x_volatile_regs(struct device *dev, unsigned int reg)
+ {
+ 	bool is_volatile;
+ 
++	/*
++	 * The page register sits at offset 0 of every page. regcache_sync()
++	 * switches pages with the cache bypassed, so a cached copy of it no
++	 * longer matches the chip after a sync, and the next accesses to
++	 * page 0 land on another page. Never cache it. (Upstream regmap fixed
++	 * this in 6.7 with commit 0ec7731655de; 5.15.32 does not have it.)
++	 */
++	if (TAC_PAGE_REG(reg) == TAC_PAGE_SELECT)
++		return true;
++
+ 	switch (reg) {
+ 	case TAC5X1X_RESET:
+ 	case TAC5X1X_VREF:

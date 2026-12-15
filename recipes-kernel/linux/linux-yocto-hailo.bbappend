@@ -19,6 +19,10 @@ SRC_URI:append = " \
     file://0016-spi-advertise-the-QSPI-transfer-size-limit-through-spi-mux.patch \
     file://0017-leds-lp55xx-register-LEDs-with-their-device-tree-node.patch \
     file://0018-hummingboard-iiot-let-the-boot-LED-pattern-settle-on-the-final-colour.patch \
+    file://0019-ASoC-codecs-add-the-TI-TAC5x1x-codec-driver.patch \
+    file://0020-ASoC-tac5x1x-fix-the-build-with-CONFIG_WERROR-and-the-TAC5111-probe.patch \
+    file://0021-ASoC-tac5x1x-set-the-1.8-V-supply-modes-from-the-regulators.patch \
+    file://0022-ASoC-tac5x1x-do-not-cache-the-page-register.patch \
 "
 
 # defconfig

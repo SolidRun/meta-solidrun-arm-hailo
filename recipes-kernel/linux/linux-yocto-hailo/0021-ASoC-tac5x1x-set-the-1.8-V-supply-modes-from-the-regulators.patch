@@ -1,0 +1,141 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: guillermo <guillermo.karsz@solid-run.com>
+Date: Tue, 15 Dec 2026 10:10:00 +0000
+Subject: [PATCH] ASoC: tac5x1x: set the 1.8 V supply modes from the regulators
+
+On the SolidSense AIoT with the Hailo-15 SOM the codec's AVDD and IOVDD
+are VDD_VIO, the SOM I/O rail, at 1.8 V. TAC5111 datasheet (SLASF25A)
+section 9.3: with AVDD at 1.8 V set AVDD_MODE (DEV_MISC_CFG bit 2) right
+after power-up; with IOVDD at 1.8 V or 1.2 V the first write after
+power-up or reset must set IOVDD_IO_MODE (bit 1). The TI driver never
+sets them.
+
+- Get and enable the regulators before the reset (they were enabled
+  after it), so their voltages are known.
+- Right after the reset, write the mode bits for each supply whose
+  regulator voltage is below 2.0 V. A supply with no known voltage
+  (dummy regulator) keeps the reset value, as before.
+- Write them again in runtime resume, before the sleep-mode exit, in
+  case the supplies were really switched off.
+- Print the supply voltages, the bits written and the codec's
+  AVDD_IOVDD_STS register at probe, and warn if the codec reports a
+  3.3 V supply (it then forces the mode bit to 0).
+
+A reset failure now also disables the regulators.
+---
+ sound/soc/codecs/tac5x1x-i2c.c | 64 ++++++++++++++++++++++++++++++----
+ sound/soc/codecs/tac5x1x.h     |  6 ++++
+ 2 files changed, 64 insertions(+), 6 deletions(-)
+
+diff --git a/sound/soc/codecs/tac5x1x-i2c.c b/sound/soc/codecs/tac5x1x-i2c.c
+index e116cb19a21f..2063ba3f19af 100644
+--- a/sound/soc/codecs/tac5x1x-i2c.c
++++ b/sound/soc/codecs/tac5x1x-i2c.c
+@@ -1982,6 +1982,53 @@ static s32 tac5x1x_init(struct tac5x1x_priv *tac5x1x)
+ 				      ARRAY_SIZE(tac5x1x_init_reg_seq));
+ }
+ 
++/*
++ * Datasheet (SLASF25A) section 9.3: with IOVDD at 1.8 V or 1.2 V the first
++ * write after power-up or reset must set IOVDD_IO_MODE, and with AVDD at
++ * 1.8 V AVDD_MODE must be set right after power-up. DEV_MISC_CFG is 0x00
++ * at that point. The voltages come from the iovdd and avdd regulators; a
++ * supply with no known voltage (dummy regulator) keeps the reset value,
++ * the 3.3 V setting, as before. Returns the mode bits written.
++ */
++static unsigned int tac5x1x_set_supply_mode(struct tac5x1x_priv *tac5x1x)
++{
++	int iovdd_uv = regulator_get_voltage(tac5x1x_regulators[0].consumer);
++	int avdd_uv = regulator_get_voltage(tac5x1x_regulators[1].consumer);
++	unsigned int mode = 0;
++
++	if (iovdd_uv > 0 && iovdd_uv < 2000000)
++		mode |= TAC5X1X_VREF_IOVDD_IO_MODE;
++	if (avdd_uv > 0 && avdd_uv < 2000000)
++		mode |= TAC5X1X_VREF_AVDD_MODE;
++
++	if (mode)
++		regmap_write(tac5x1x->regmap, TAC5X1X_VREF, mode);
++
++	return mode;
++}
++
++static void tac5x1x_report_supply_mode(struct tac5x1x_priv *tac5x1x,
++				       unsigned int mode)
++{
++	unsigned int sts = 0;
++	int ret;
++
++	/* VDDSTS is not a volatile register in the regmap: read the chip */
++	regcache_cache_bypass(tac5x1x->regmap, true);
++	ret = regmap_read(tac5x1x->regmap, TAC5X1X_VDDSTS, &sts);
++	regcache_cache_bypass(tac5x1x->regmap, false);
++
++	dev_info(tac5x1x->dev,
++		 "IOVDD %d uV, AVDD %d uV: DEV_MISC_CFG 0x%02x, AVDD_IOVDD_STS 0x%02x%s\n",
++		 regulator_get_voltage(tac5x1x_regulators[0].consumer),
++		 regulator_get_voltage(tac5x1x_regulators[1].consumer),
++		 mode, sts, ret ? " (read failed)" : "");
++	if (!ret && (sts & (TAC5X1X_VDDSTS_AVDD_MODE_STS |
++			    TAC5X1X_VDDSTS_IOVDD_IO_MODE_STS)))
++		dev_warn(tac5x1x->dev,
++			 "codec detected a 3.3 V supply, its 1.8 V mode is off\n");
++}
++
+ static s32 tac5x1x_reset(struct tac5x1x_priv *tac5x1x)
+ {
+ 	s32 ret;
+@@ -2443,6 +2490,9 @@ static int tac5x1x_pm_runtime_resume(struct device *dev)
+ 
+ 	regcache_cache_only(tac5x1x->regmap, false);
+ 
++	/* Supply modes first, in case the supplies were really off */
++	tac5x1x_set_supply_mode(tac5x1x);
++
+ 	/* Step 1: Exit sleep mode (SLEEP_ENZ = 1) */
+ 	ret = snd_soc_component_update_bits(component, TAC5X1X_VREF,
+ 				TAC5X1X_VREF_SLEEP_ACTIVE_MASK,
+@@ -2785,18 +2835,20 @@ static s32 tac5x1x_probe(struct device *dev, struct regmap *regmap,
+ 	INIT_DELAYED_WORK(&tac5x1x->powerup_work, post_powerup_work);
+ 	dev_set_drvdata(dev, tac5x1x);
+ 
+-	ret = tac5x1x_reset(tac5x1x);
++	/* Supplies first: the supply mode after reset needs their voltages */
++	ret = tac5x1x_setup_regulators(dev, tac5x1x);
+ 	if (ret) {
+-		dev_err(dev, "Failed to reset device\n");
++		dev_err(dev, "Failed to setup regulators\n");
+ 		return ret;
+ 	}
+-	tac5x1x_init(tac5x1x);
+ 
+-	ret = tac5x1x_setup_regulators(dev, tac5x1x);
++	ret = tac5x1x_reset(tac5x1x);
+ 	if (ret) {
+-		dev_err(dev, "Failed to setup regulators\n");
+-		return ret;
++		dev_err(dev, "Failed to reset device\n");
++		goto err_disable_regulators;
+ 	}
++	tac5x1x_report_supply_mode(tac5x1x, tac5x1x_set_supply_mode(tac5x1x));
++	tac5x1x_init(tac5x1x);
+ 
+ 	if (np) {
+ 		ret = tac5x1x_parse_dt(tac5x1x, np);
+diff --git a/sound/soc/codecs/tac5x1x.h b/sound/soc/codecs/tac5x1x.h
+index 6f974d13d437..e0418d99ec92 100644
+--- a/sound/soc/codecs/tac5x1x.h
++++ b/sound/soc/codecs/tac5x1x.h
+@@ -305,6 +305,12 @@
+ #define	TAC5X1X_PASIRXCH_SLOT_1			0x01
+ 
+ #define	TAC5X1X_VREF_SLEEP_EXIT_VREF_EN		0x08
++#define	TAC5X1X_VREF_AVDD_MODE			0x04
++#define	TAC5X1X_VREF_IOVDD_IO_MODE		0x02
++
++/* TAC5X1X_VDDSTS: set = 3.3 V detected, the matching mode bit is forced to 0 */
++#define	TAC5X1X_VDDSTS_AVDD_MODE_STS		0x80
++#define	TAC5X1X_VDDSTS_IOVDD_IO_MODE_STS	0x40
+ #define	TAC5X1X_VREF_SLEEP_ACTIVE_MASK		0x01
+ #define	TAC5X1X_VREF_SLEEP_ENZ_SHIFT		0
+ #define	TAC5X1X_VREF_SLEEP_ENZ_ACTIVE		1
