@@ -1,0 +1,67 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: guillermo <guillermo.karsz@solid-run.com>
+Date: Wed, 16 Dec 2026 12:05:00 +0000
+Subject: [PATCH] hailo15-solidrun: AIoT: add the LM3645 flash LED on the flash
+ card
+
+The flash card (J6) LM3645 flash LED driver sits on I2C1 @0x65, the
+carrier bus with the TAC5111 codec and the carrier EEPROM. Its HWEN pin
+is FLASH_EN (GPIO_20, gpio1 line 4). Add it for the leds-lm3645 driver:
+one IR flash LED, torch up to 360 mA and flash up to 1.5 A per output,
+flash time-out up to 400 ms.
+
+The strobe and torch pins are not described: the driver sets torch and
+flash over I2C. Only the AIoT DT changes; the IIoT DT is unchanged.
+---
+ arch/arm64/boot/dts/hailo/solidrun-aiot.dtsi | 25 +++++++++++++++++++-
+ 1 file changed, 24 insertions(+), 1 deletion(-)
+
+diff --git a/arch/arm64/boot/dts/hailo/solidrun-aiot.dtsi b/arch/arm64/boot/dts/hailo/solidrun-aiot.dtsi
+index 2cec203..c9e04ec 100644
+--- a/arch/arm64/boot/dts/hailo/solidrun-aiot.dtsi
++++ b/arch/arm64/boot/dts/hailo/solidrun-aiot.dtsi
+@@ -3,10 +3,12 @@
+  * Copyright (c) 2026 SolidRun Ltd.
+  *
+  * SolidSense AIoT carrier (rev 1.1) for the Hailo-15 SOM.
+- * The flash card (J6) is used from userspace over I2C.
++ * Flash card (J6): the LM3645 (IR illuminator) uses the leds-lm3645
++ * driver; the other flash card devices are used from userspace over I2C.
+  */
+ 
+ #include <dt-bindings/gpio/gpio.h>
++#include <dt-bindings/leds/common.h>
+ 
+ / {
+     leds {
+@@ -192,6 +194,27 @@
+         read-only;
+     };
+ 
++    /*
++     * Flash card (J6): LM3645 flash LED driver, IR illuminator.
++     * HWEN = FLASH_EN (GPIO_20, gpio1 line 4); the chip answers on I2C
++     * only while HWEN is high. Torch and flash are set over I2C; the
++     * strobe and torch pins (FLASH_TRIG1/2, FLASH_TOR/TX) are not used.
++     * Without a flash card the probe fails (no answer on I2C).
++     */
++    flash_led: led-controller@65 {
++        compatible = "ti,lm3645";
++        reg = <0x65>;
++        enable-gpios = <&gpio1 4 GPIO_ACTIVE_HIGH>; /* FLASH_EN */
++
++        led {
++            function = LED_FUNCTION_FLASH;
++            color = <LED_COLOR_ID_IR>;
++            led-max-microamp = <360000>;
++            flash-max-microamp = <1500000>;
++            flash-max-timeout-us = <400000>;
++        };
++    };
++
+     /* U25 */
+     i2c-switch@70 {
+         compatible = "nxp,pca9546";
+-- 
+2.55.0
+

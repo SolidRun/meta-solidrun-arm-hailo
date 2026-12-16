@@ -1,0 +1,47 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: guillermo <guillermo.karsz@solid-run.com>
+Date: Wed, 16 Dec 2026 16:00:00 +0000
+Subject: [PATCH] hailo15-solidrun: AIoT: make the carrier EEPROM writable
+
+The carrier EEPROM (U26, AT24C02D, I2C1 @0x57) was described as
+read-only, so /sys/bus/i2c/devices/1-0057/eeprom could not be written
+and the board could not be programmed from Linux, as the HummingBoard
+IIoT carrier EEPROM can. The chip's WP pin has a pull-down, so the
+EEPROM itself accepts writes.
+
+- Remove read-only.
+- pagesize 16 -> 8: the AT24C02D writes 8-byte pages. With 16, the at24
+  driver lets one write cross an 8-byte page boundary, and the chip
+  wraps the rest of that write to the start of its page.
+
+compatible stays "atmel,24c02" (256 bytes). Only the AIoT DT changes;
+the IIoT DT is unchanged.
+---
+ arch/arm64/boot/dts/hailo/solidrun-aiot.dtsi | 8 ++++++--
+ 1 file changed, 6 insertions(+), 2 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/hailo/solidrun-aiot.dtsi b/arch/arm64/boot/dts/hailo/solidrun-aiot.dtsi
+index c9e04ec..4d2b255 100644
+--- a/arch/arm64/boot/dts/hailo/solidrun-aiot.dtsi
++++ b/arch/arm64/boot/dts/hailo/solidrun-aiot.dtsi
+@@ -187,11 +187,15 @@
+         ti,gpa-gpio = <0>;
+     };
+ 
++    /*
++     * U26, AT24C02D carrier EEPROM (256 bytes, 8-byte write pages).
++     * WP has a pull-down, so the chip accepts writes; writable from
++     * Linux for programming (/sys/bus/i2c/devices/1-0057/eeprom).
++     */
+     carrier_eeprom: eeprom@57 {
+         compatible = "atmel,24c02";
+         reg = <0x57>;
+-        pagesize = <16>;
+-        read-only;
++        pagesize = <8>;
+     };
+ 
+     /*
+-- 
+2.55.0
+
