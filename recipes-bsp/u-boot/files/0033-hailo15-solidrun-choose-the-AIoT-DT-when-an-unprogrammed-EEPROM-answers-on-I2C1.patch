@@ -1,0 +1,210 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: guillermo <guillermo.karsz@solid-run.com>
+Date: Wed, 16 Dec 2026 15:00:00 +0000
+Subject: [PATCH] hailo15-solidrun: choose the AIoT DT when an unprogrammed
+ EEPROM answers on I2C1
+
+Carrier detection (SOM rev 1.1) read the carrier EEPROM at 0x57 on
+I2C1 and, only if that read failed, on I2C2. An EEPROM whose content
+named no known carrier (blank, erased, bad TLV or CRC, unknown part
+number) meant the fitImage default (IIoT DT) on either bus.
+
+Only the SolidSense AIoT has an EEPROM at I2C1 @0x57; the HummingBoard
+IIoT's carrier EEPROM is on I2C2. New order:
+
+1. I2C1 @0x57 with a valid TLV and a known part number decides. I2C2
+   is not read (on the AIoT its pins are flash card lines).
+2. Otherwise I2C2 @0x57: a valid TLV with a known part number decides.
+   This also covers a device that answers on I2C1 for another reason
+   (for example behind an I2C switch channel left open): a programmed
+   IIoT EEPROM still wins.
+3. Otherwise, if a device answered on I2C1 @0x57: the AIoT
+   configuration (fallback).
+4. Otherwise the fitImage default, as before.
+
+The Carrier line shows both reads, for example on an AIoT with a blank
+EEPROM:
+
+  Carrier: i2c1@0x57: no TlvInfo header (blank?); i2c2@0x57 read failed (-121, 3 ms) -> aiot (fallback); detected -> using #conf-hailo_hailo15-solidrun-aiot.dtb
+
+Unchanged: a user's fit_image_conf still wins; I2C1 read fails -> I2C2
+decides as before (known part number, else the default); SOM rev 1.0
+runs the original code. The EEPROMs are only read, and the environment
+is only changed in RAM.
+---
+ .../hailo/hailo15-solidrun/hailo15_solidrun.c | 114 ++++++++++++------
+ 1 file changed, 79 insertions(+), 35 deletions(-)
+
+diff --git a/board/hailo/hailo15-solidrun/hailo15_solidrun.c b/board/hailo/hailo15-solidrun/hailo15_solidrun.c
+index e0f97a6f17..9f2ae62f26 100644
+--- a/board/hailo/hailo15-solidrun/hailo15_solidrun.c
++++ b/board/hailo/hailo15-solidrun/hailo15_solidrun.c
+@@ -158,12 +158,12 @@ int get_som_rev(void)
+ /*
+  * Carrier detection, SOM rev 1.1 only (see set_fit_image_configurations()):
+  * read the carrier EEPROM (256 bytes, 1-byte offsets, @0x57) on I2C1
+- * (AIoT, AT24C02D) and, only if that read fails, on I2C2 (IIoT).
+- * Read-only: the EEPROM is never written. Runs on every boot. The part
+- * number (TLV 0x22) is looked up in the carrier table in carrier_tlv.c.
+- * Anything else (no I2C node, stuck bus, NACK, read error, bad TLV or
+- * CRC, unknown part number) means "default". The I2C driver times out
+- * on a stuck bus, so this cannot hang the boot.
++ * (AIoT, AT24C02D) and, unless that one names a known carrier, on I2C2
++ * (IIoT). Read-only: the EEPROM is never written. Runs on every boot.
++ * The part number (TLV 0x22) is looked up in the carrier table in
++ * carrier_tlv.c. No known carrier on either bus means the AIoT if a
++ * device answered on I2C1 @0x57 (see carrier_detect()), else "default".
++ * The I2C driver times out on a stuck bus, so this cannot hang the boot.
+  *
+  * TODO(BSP 1.13): I2C1 is disabled in U-Boot's DT (qSPI,
+  * u-boot.dtb.signed). Bound here at runtime to avoid a qSPI change on
+@@ -231,73 +231,117 @@ static int carrier_eeprom_read(const char *path, u8 *buf, int len)
+ }
+ 
+ /*
+- * Find, read and check the carrier EEPROM and look the part number up
+- * in the carrier table (carrier_tlv.c). I2C1 first; I2C2 only if the
+- * I2C1 read fails, so on the AIoT (whose I2C2 pins are flash card lines:
+- * FLASH_TRIG2, FLASH_TOR/TX) I2C2 is never touched while I2C1 works.
+- * Prints what it found (continues the "Carrier: " line) and returns the
+- * carrier, or NULL for the default.
++ * Part number of the carrier chosen when a device answers on I2C1 @0x57
++ * but no known carrier is found (blank, erased, bad TLV or CRC, unknown
++ * part number, and nothing known on I2C2 either). Only the SolidSense
++ * AIoT has an EEPROM at I2C1 @0x57; the HummingBoard IIoT's carrier
++ * EEPROM is on I2C2.
+  */
+-static const struct carrier_info *carrier_detect(void)
++#define CARRIER_I2C1_FALLBACK_PN	"SRHBAIOT"
++
++/*
++ * Read and check the carrier EEPROM on one bus (name: "i2c1"/"i2c2" for
++ * the log) and look its part number up. Prints what it found, without
++ * the result ("<name>@0x57: part number ..., CRC ok", "... read
++ * failed (...)", ...). *answered says whether a device answered at 0x57
++ * (the read itself worked). Returns the known carrier, or NULL.
++ */
++static const struct carrier_info *carrier_read_bus(const char *name,
++						   const char *path,
++						   bool *answered)
+ {
+ 	u8 buf[CARRIER_EEPROM_SIZE];
+ 	char pn[CARRIER_TLV_PN_MAX];
+ 	const struct carrier_info *carrier;
+-	const char *bus = "i2c1";
+ 	ulong start;
+ 	int ret;
+ 
+ 	start = get_timer(0);
+-	ret = carrier_eeprom_read(CARRIER_I2C_PATH, buf, sizeof(buf));
++	ret = carrier_eeprom_read(path, buf, sizeof(buf));
++	*answered = !ret;
+ 	if (ret) {
+-		printf("i2c1@0x%02x read failed (%d, %lu ms); ",
++		printf("%s@0x%02x read failed (%d, %lu ms)", name,
+ 		       CARRIER_EEPROM_ADDR, ret, get_timer(start));
+-		bus = "i2c2";
+-		start = get_timer(0);
+-		ret = carrier_eeprom_read(CARRIER_I2C2_PATH, buf, sizeof(buf));
+-		if (ret) {
+-			printf("i2c2@0x%02x read failed (%d, %lu ms) -> default",
+-			       CARRIER_EEPROM_ADDR, ret, get_timer(start));
+-			return NULL;
+-		}
++		return NULL;
+ 	}
+ 
+-	printf("%s@0x%02x: ", bus, CARRIER_EEPROM_ADDR);
++	printf("%s@0x%02x: ", name, CARRIER_EEPROM_ADDR);
+ 
+ 	ret = carrier_tlv_get_pn(buf, sizeof(buf), pn, sizeof(pn));
+ 	if (ret == CTLV_ERR_HEADER) {
+-		/* Blank EEPROM: normal on older IIoT boards, not a warning */
+-		printf("%s -> default", carrier_tlv_strerror(ret));
++		/* Blank EEPROM: normal on older boards, not a warning */
++		printf("%s", carrier_tlv_strerror(ret));
+ 		return NULL;
+ 	}
+ 	if (ret != CTLV_OK) {
+ 		if (pn[0])
+-			printf("WARNING: part number %s, %s -> default", pn,
++			printf("WARNING: part number %s, %s", pn,
+ 			       carrier_tlv_strerror(ret));
+ 		else
+-			printf("WARNING: %s -> default",
+-			       carrier_tlv_strerror(ret));
++			printf("WARNING: %s", carrier_tlv_strerror(ret));
+ 		return NULL;
+ 	}
+ 
+ 	carrier = carrier_lookup(pn);
+ 	if (!carrier) {
+-		printf("WARNING: unknown part number %s, CRC ok -> default", pn);
++		printf("WARNING: unknown part number %s, CRC ok", pn);
+ 		return NULL;
+ 	}
+ 
+-	printf("part number %s, CRC ok -> %s", pn, carrier->name);
++	printf("part number %s, CRC ok", pn);
+ 	return carrier;
+ }
+ 
++/*
++ * Find the carrier (continues the "Carrier: " line, returns the carrier
++ * or NULL for the default):
++ * 1. I2C1 @0x57 with a known part number decides; I2C2 is not read.
++ *    On the AIoT, I2C2's pins are flash card lines (FLASH_TRIG2,
++ *    FLASH_TOR/TX), so they stay untouched on a programmed AIoT.
++ * 2. Otherwise I2C2 @0x57: a known part number decides.
++ * 3. Otherwise, if a device answered on I2C1 @0x57: the AIoT (fallback).
++ *    Only the AIoT has an EEPROM there. I2C2 is read first so that a
++ *    device seen on I2C1 for another reason (for example behind an
++ *    I2C switch channel left open) cannot override a programmed IIoT
++ *    EEPROM.
++ * 4. Otherwise the default.
++ */
++static const struct carrier_info *carrier_detect(void)
++{
++	const struct carrier_info *carrier;
++	bool i2c1_answered, i2c2_answered;
++
++	carrier = carrier_read_bus("i2c1", CARRIER_I2C_PATH, &i2c1_answered);
++	if (!carrier) {
++		printf("; ");
++		carrier = carrier_read_bus("i2c2", CARRIER_I2C2_PATH,
++					   &i2c2_answered);
++	}
++	if (carrier) {
++		printf(" -> %s", carrier->name);
++		return carrier;
++	}
++
++	if (i2c1_answered) {
++		carrier = carrier_lookup(CARRIER_I2C1_FALLBACK_PN);
++		if (carrier) {
++			printf(" -> %s (fallback)", carrier->name);
++			return carrier;
++		}
++	}
++
++	printf(" -> default");
++	return NULL;
++}
++
+ /*
+  * SOM rev 1.1: set fit_image_conf (the kernel fitImage configuration
+  * bootm uses) on every boot, in RAM only:
+  * - User override: a non-empty fit_image_conf that is not the value
+  *   detection set (fit_image_conf_auto). It is kept as it is.
+- * - Otherwise the carrier decides: its fit_conf, or the fitImage
+- *   default (IIoT DT) for the IIoT, an unknown carrier or no carrier
+- *   EEPROM. fit_image_conf and fit_image_conf_auto are both set to the
++ * - Otherwise the carrier decides (carrier_detect()): its fit_conf, or
++ *   the fitImage default (IIoT DT) for the IIoT or when no carrier is
++ *   found. fit_image_conf and fit_image_conf_auto are both set to the
+  *   result, or both deleted for the default. If the environment gets
+  *   saved (saveenv, auto_uboot_update), the two still match on the next
+  *   boot, so the value counts as detected and is chosen again: it never
+-- 
+2.55.0
+
