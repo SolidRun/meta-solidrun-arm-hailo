@@ -27,6 +27,7 @@ SRC_URI:append = " \
     file://0024-hailo15-solidrun-AIoT-add-the-two-IMX678-cameras.patch \
     file://0025-leds-flash-add-the-TI-LM3645-flash-LED-driver.patch \
     file://0026-hailo15-solidrun-AIoT-add-the-LM3645-flash-LED-on-the-flash-card.patch \
+    file://0027-hailo15-solidrun-AIoT-make-the-carrier-EEPROM-writable.patch \
 "
 
 # defconfig
