@@ -1,0 +1,10 @@
+# SolidSense AIoT: name the LTE modem's network interface lte0 (instead of
+# ethN, which the IIoT uses for Ethernet).
+#
+# Modem: Sequans GC02S1 on the M.2 slot, USB 258d:2000. Its network interface
+# comes from cdc_ether; its AT ports are ttyACM* (subsystem tty, not matched).
+# Matched on the modem's USB ID, not on the driver: cdc_ether also drives
+# USB-Ethernet adapters and phone tethering.
+# AIoT only (checked from the DT model), so the IIoT keeps its interface names
+# even with the same modem fitted.
+ACTION=="add", SUBSYSTEM=="net", KERNEL=="eth*", ATTRS{idVendor}=="258d", ATTRS{idProduct}=="2000", PROGRAM=="/bin/cat /proc/device-tree/model", RESULT=="*SolidSense AIoT*", NAME="lte0"

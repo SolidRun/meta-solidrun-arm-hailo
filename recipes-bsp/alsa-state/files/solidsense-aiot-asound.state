@@ -1,0 +1,57 @@
+state.SolidSenseAIoT {
+	control.1 {
+		iface MIXER
+		name 'ASI_RX_CH1_EN Switch'
+		value true
+	}
+	control.2 {
+		iface MIXER
+		name 'OUT1x Source'
+		value 'DAC Input'
+	}
+	control.3 {
+		iface MIXER
+		name 'OUT1x Config'
+		value 'Pseudo differential with OUTxM as VCOM'
+	}
+	control.4 {
+		iface MIXER
+		name 'OUT1x Driver'
+		value 'Line-out'
+	}
+	control.5 {
+		iface MIXER
+		name 'IN1 Source Mux'
+		value 'PDM'
+	}
+	control.6 {
+		iface MIXER
+		name 'IN2 Source Mux'
+		value 'PDM'
+	}
+	control.7 {
+		iface MIXER
+		name 'ASI_TX_CH1_EN Capture Switch'
+		value true
+	}
+	control.8 {
+		iface MIXER
+		name 'ASI_TX_CH2_EN Capture Switch'
+		value true
+	}
+	control.9 {
+		iface MIXER
+		name 'PDM Clk Divider'
+		value '1.4112 MHz or 1.536 MHz'
+	}
+	control.10 {
+		iface MIXER
+		name 'PDM1 Digital Capture Volume'
+		value 200
+	}
+	control.11 {
+		iface MIXER
+		name 'PDM2 Digital Capture Volume'
+		value 200
+	}
+}

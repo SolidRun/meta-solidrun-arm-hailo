@@ -1,0 +1,49 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: guillermo <guillermo.karsz@solid-run.com>
+Date: Tue, 15 Dec 2026 10:05:00 +0000
+Subject: [PATCH] ASoC: tac5x1x: fix the build with CONFIG_WERROR and the
+ TAC5111 probe
+
+Two fixes to the TI driver as imported:
+
+- tac5x1x_setup_gpios() declares asi1_val after code. Our kernel builds
+  with CONFIG_WERROR=y, so -Wdeclaration-after-statement stops the
+  build. Move the declaration to the top of the function.
+
+- tac5x1x_add_ip_diag_controls() returns ret, which is never set for
+  the TAC5111/5112/5211/5212 and TAD5112/5212 (they only update two
+  threshold registers). The component probe fails if the stack value
+  happens to be negative. Start ret at 0.
+---
+ sound/soc/codecs/tac5x1x-i2c.c | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/sound/soc/codecs/tac5x1x-i2c.c b/sound/soc/codecs/tac5x1x-i2c.c
+index 1617d0c59669..e116cb19a21f 100644
+--- a/sound/soc/codecs/tac5x1x-i2c.c
++++ b/sound/soc/codecs/tac5x1x-i2c.c
+@@ -1855,6 +1855,7 @@ static void tac5x1x_setup_gpios(struct snd_soc_component *component)
+ 	s32 *gpio_drive = tac5x1x->gpio_setup->gpio_drive;
+ 	s32 *gpio_func = tac5x1x->gpio_setup->gpio_func;
+ 	s32 *pdm_input_pins = tac5x1x->gpio_setup->pdm_input_pins;
++	u8 asi1_val = 0;
+ 
+ 	/* setup GPIO functions */
+ 	/* GPIO1 */
+@@ -1938,7 +1939,6 @@ static void tac5x1x_setup_gpios(struct snd_soc_component *component)
+ 	}
+ 
+ 	/* ASI1: Configure ASI data input/output configuration */
+-	u8 asi1_val = 0;
+ 	if (tac5x1x->gpio_setup->asi_dout_cfg >= 0)
+ 		asi1_val |= ((tac5x1x->gpio_setup->asi_dout_cfg & 0x03) << 6);
+ 	if (tac5x1x->gpio_setup->asi_din_cfg >= 0)
+@@ -2124,7 +2124,7 @@ static s32 tac5x1x_add_ip_diag_controls(struct snd_soc_component *component)
+ {
+ 	struct tac5x1x_priv *tac5x1x =
+ 		snd_soc_component_get_drvdata(component);
+-	s32 ret;
++	s32 ret = 0;
+ 
+ 	switch (tac5x1x->codec_type) {
+ 	case TAA5212:

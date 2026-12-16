@@ -1,0 +1,71 @@
+#!/bin/sh
+### BEGIN INIT INFO
+# Provides:          lte-data
+# Required-Start:    $local_fs $syslog
+# Required-Stop:
+# Default-Start:     2 3 4 5
+# Default-Stop:      0 1 6
+# Short-Description: LTE data on the SolidSense AIoT (DHCP on lte0)
+### END INIT INFO
+#
+# SolidSense AIoT: the LTE modem (Sequans GC02S1, M.2) gives its data
+# connection over USB (cdc_ether) as lte0 (udev rule 70-solidrun-aiot-lte0).
+# ConnMan ignores lte0 (main.conf), so this runs the DHCP client on it:
+# - lte0 appears a few seconds after boot and again after a modem reset:
+#   wait for it, and start udhcpc again when it exits (it exits when lte0
+#   goes away);
+# - udhcpc keeps asking until the modem answers, which needs a SIM that
+#   registers;
+# - /usr/share/udhcpc/lte0.script sets the address, a default route with
+#   metric 100 (the Wi-Fi route from ConnMan stays first) and the LTE DNS
+#   servers after ConnMan's.
+# Does nothing on other carriers.
+
+PIDFILE=/var/run/lte-data.pid
+UDHCPC_PIDFILE=/var/run/udhcpc.lte0.pid
+
+is_aiot() {
+	grep -q "SolidSense AIoT" /proc/device-tree/model 2>/dev/null
+}
+
+supervise() {
+	while :; do
+		while [ ! -e /sys/class/net/lte0 ]; do
+			sleep 2
+		done
+		/sbin/udhcpc -f -S -R -i lte0 -p $UDHCPC_PIDFILE \
+			-s /usr/share/udhcpc/lte0.script
+		sleep 5
+	done
+}
+
+case "$1" in
+start)
+	is_aiot || exit 0
+	if [ -f $PIDFILE ] && kill -0 "$(cat $PIDFILE)" 2>/dev/null; then
+		exit 0
+	fi
+	echo "Starting LTE data (lte0)"
+	supervise </dev/null >/dev/null 2>&1 &
+	echo $! > $PIDFILE
+	;;
+stop)
+	[ -f $PIDFILE ] || exit 0
+	echo "Stopping LTE data (lte0)"
+	kill "$(cat $PIDFILE)" 2>/dev/null
+	# -R: udhcpc releases the lease and removes the address on exit
+	[ -f $UDHCPC_PIDFILE ] && kill "$(cat $UDHCPC_PIDFILE)" 2>/dev/null
+	rm -f $PIDFILE
+	;;
+restart)
+	$0 stop
+	sleep 1
+	$0 start
+	;;
+*)
+	echo "Usage: $0 {start|stop|restart}" >&2
+	exit 1
+	;;
+esac
+
+exit 0

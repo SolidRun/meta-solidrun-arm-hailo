@@ -1,0 +1,350 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: guillermo <guillermo.karsz@solid-run.com>
+Date: Tue, 15 Dec 2026 12:00:00 +0000
+Subject: [PATCH] hailo15-solidrun: add the SolidSense AIoT device tree
+
+New hailo15-solidrun-aiot.dts = hailo15-sr-som.dtsi + solidrun-aiot.dtsi
+for the SolidSense AIoT carrier (rev 1.1). The IIoT DT and the SOM file
+are not changed.
+
+- LTE modem: LTE_PWR and LTE_RST# (SOM expander lines 14 and 12) on at
+  boot.
+- U25 I2C switch (reset on GPIO_7), one channel per camera connector.
+- CPU LED D10 (GPIO_3), heartbeat.
+- MCU_INT (GPIO_28) pull-up.
+- Carrier EEPROM on I2C1 @0x57, read-only.
+- Ethernet off: the AIoT has no Ethernet.
+- gpiochip1 line names: GPIO_20 FLASH_EN, GPIO_21 FLASH_TRIG1, GPIO_28
+  MCU_INT, GPIO_29 MCU_RES. Names only: nothing is requested or driven,
+  and MCU_RES must never be driven from Linux. gpio1 reads its names
+  from entries 16..31 (gpio-cmsdk offset 16), so the list keeps all 32
+  entries.
+- Pin mode 3 lock: pins 16-31 share one pin mode, and the Hailo pinctrl
+  driver picks the lowest mode allowed by every group claimed so far.
+  With only UART0 CTS/RTS claimed (modes 0, 3, 5), the first request of
+  GPIO_20/21/29 would switch the pins to mode 0, where MCU_INT can't be
+  a GPIO. GPIO_27 (not connected on the AIoT) is claimed as a GPIO
+  through the SOM's pinctrl_gpio27 (modes 2, 3, 6), as on the IIoT, so
+  only mode 3 is left. In mode 3, GPIO_22/23/24 (FLASH_TRIG2,
+  FLASH_TOR/TX, FLASH_INT) are not GPIOs; they keep their SOM names.
+- Audio:
+  - U11, TAC5111 codec on I2C1 @0x50 (CONFIG_SND_SOC_TAC5X1X). AVDD and
+    IOVDD = VDD_VIO, 1.8 V with the Hailo-15 SOM (new fixed regulator),
+    so VREF 1.375 V and MICBIAS = VREF. GPIO1/GPIO2 = PDM data/clock for
+    the two microphones (U13, U14). GPO1 (AUDIO_INT) off: GPIO_19 is not
+    a GPIO in pin mode 3. GPI1 (AUD_CLK) off: not connected on the Hailo
+    SOM, the codec runs from BCLK.
+  - Hailo I2S (i2s_cpu_master, dedicated pads, no pin mux) as bit clock
+    and frame master with Hailo's sound card node (audio_card_master),
+    as on Hailo's SBC (hailo15-sbc.dts), including its SCU DMA pacing.
+    Card name "SolidSense-AIoT".
+  - U12, PAM8302 speaker amplifier as a simple-audio-amplifier
+    (CONFIG_SND_SOC_SIMPLE_AMPLIFIER) on AUDIO_AMP_SD# = GPIO_16, supply
+    VDD_AUDIO (VDD_5V through FB4, new fixed regulator). The PAM8302 is
+    mono: both amplifier inputs come from codec OUT1 and both outputs go
+    to the speaker, so the amplifier is on only while the playback path
+    is powered. An unrouted amplifier input would be an always-active
+    DAPM source and keep it on.
+
+The cameras are added in the next patch.
+---
+ arch/arm64/boot/dts/hailo/Makefile            |   1 +
+ .../boot/dts/hailo/hailo15-solidrun-aiot.dts  |  14 +
+ arch/arm64/boot/dts/hailo/solidrun-aiot.dtsi  | 256 ++++++++++++++++++
+ 3 files changed, 271 insertions(+)
+ create mode 100644 arch/arm64/boot/dts/hailo/hailo15-solidrun-aiot.dts
+ create mode 100644 arch/arm64/boot/dts/hailo/solidrun-aiot.dtsi
+
+diff --git a/arch/arm64/boot/dts/hailo/Makefile b/arch/arm64/boot/dts/hailo/Makefile
+index ea17f2d354ea..f0a5e68ddced 100644
+--- a/arch/arm64/boot/dts/hailo/Makefile
++++ b/arch/arm64/boot/dts/hailo/Makefile
+@@ -1,5 +1,6 @@
+ # SPDX-License-Identifier: GPL-2.0
+ dtb-$(CONFIG_ARCH_HAILO15) += hailo15-solidrun.dtb
++dtb-$(CONFIG_ARCH_HAILO15) += hailo15-solidrun-aiot.dtb
+ dtb-$(CONFIG_ARCH_HAILO15) += hailo15-sr-som-v1-overlay.dtbo
+ dtb-$(CONFIG_ARCH_HAILO15) += hailo15-evb-2-camera-vpu.dtb
+ dtb-$(CONFIG_ARCH_HAILO15) += hailo15-evb-security-camera.dtb
+diff --git a/arch/arm64/boot/dts/hailo/hailo15-solidrun-aiot.dts b/arch/arm64/boot/dts/hailo/hailo15-solidrun-aiot.dts
+new file mode 100644
+index 000000000000..cdc932b882f8
+--- /dev/null
++++ b/arch/arm64/boot/dts/hailo/hailo15-solidrun-aiot.dts
+@@ -0,0 +1,14 @@
++// SPDX-License-Identifier:     GPL-2.0
++/*
++ * Copyright (c) 2026 SolidRun Ltd.
++ */
++
++/dts-v1/;
++
++#include "hailo15-sr-som.dtsi"
++#include "solidrun-aiot.dtsi"
++
++/ {
++    model = "SolidRun SolidSense AIoT";
++    compatible = "hailo,hailo15", "solidrun,solidsense_aiot";
++};
+diff --git a/arch/arm64/boot/dts/hailo/solidrun-aiot.dtsi b/arch/arm64/boot/dts/hailo/solidrun-aiot.dtsi
+new file mode 100644
+index 000000000000..90b52d0e905f
+--- /dev/null
++++ b/arch/arm64/boot/dts/hailo/solidrun-aiot.dtsi
+@@ -0,0 +1,256 @@
++// SPDX-License-Identifier:     GPL-2.0
++/*
++ * Copyright (c) 2026 SolidRun Ltd.
++ *
++ * SolidSense AIoT carrier (rev 1.1) for the Hailo-15 SOM.
++ * The flash card (J6) is used from userspace over I2C.
++ */
++
++#include <dt-bindings/gpio/gpio.h>
++
++/ {
++    leds {
++        compatible = "gpio-leds";
++
++        led-cpu {
++            /* D10, active high through Q6 */
++            label = "cpu";
++            gpios = <&gpio0 3 GPIO_ACTIVE_HIGH>;
++            linux,default-trigger = "heartbeat";
++        };
++    };
++
++    /* SOM I/O rail on the carrier: 1.8 V with the Hailo-15 SOM */
++    reg_vdd_vio: regulator-vdd-vio {
++        compatible = "regulator-fixed";
++        regulator-name = "VDD_VIO";
++        regulator-min-microvolt = <1800000>;
++        regulator-max-microvolt = <1800000>;
++        regulator-always-on;
++    };
++
++    /* VDD_5V through FB4, speaker amplifier supply */
++    reg_vdd_audio: regulator-vdd-audio {
++        compatible = "regulator-fixed";
++        regulator-name = "VDD_AUDIO";
++        regulator-min-microvolt = <5000000>;
++        regulator-max-microvolt = <5000000>;
++        regulator-always-on;
++    };
++
++    /*
++     * U12, PAM8302 speaker amplifier (J5), input from codec OUT1.
++     * AUDIO_AMP_SD# = GPIO_16 (gpio1 line 0, a GPIO in pin mode 3), 10K
++     * pull-down: off at boot. ASoC turns it on when the playback path
++     * powers up and off when it powers down (5 s after playback ends).
++     */
++    audio_amp: audio-amplifier {
++        compatible = "simple-audio-amplifier";
++        enable-gpios = <&gpio1 0 GPIO_ACTIVE_HIGH>;
++        VCC-supply = <&reg_vdd_audio>;
++        sound-name-prefix = "Amp";
++    };
++};
++
++/* Hailo's example sensor on the SOM bus; AIoT cameras come in a later step */
++/delete-node/ &sensor_0;
++
++&pinctrl {
++    /* MCU_INT is open-drain from the MCU; the pad has a pull-down by default */
++    pinctrl_aiot_mcu_int: aiot_mcu_int {
++        pins = "GPIO_28";
++        bias-pull-up;
++    };
++};
++
++/*
++ * GPIO_16..31 = gpiochip1 lines 0..15. gpio1 takes its names from
++ * entries 16..31 of this list (gpio-cmsdk offset 16), so the list keeps
++ * all 32 entries; 0..15 are not used here.
++ *
++ * Pins 16-31 share one pin mode. This SOM uses mode 3: UART0 CTS/RTS
++ * (Bluetooth flow control) on 30/31 and GPIO on 20, 21, 28 and 29. In
++ * mode 3, GPIO_22/23 (FLASH_TRIG2, FLASH_TOR/TX) are I2C2 pins and
++ * GPIO_24 (FLASH_INT) is not a GPIO (Hailo pinctrl table: gpio22/23
++ * need mode 0, 2 or 6, gpio24 needs 2 or 6). No mode gives them as
++ * GPIOs together with BT flow control and MCU_INT, so they keep their
++ * SOM names and are not used on the AIoT.
++ *
++ * MCU_RES: name only. Never drive it from Linux (it resets the MCU).
++ *
++ * Mode 3 lock: the Hailo pinctrl driver picks the lowest mode that fits
++ * every pin group claimed so far. UART0 CTS/RTS alone allows 0, 3 and 5,
++ * so the first request of GPIO_20/21/29 would switch pins 16-31 to mode
++ * 0 and MCU_INT (GPIO_28) could no longer be a GPIO. Claiming GPIO_27 as
++ * a GPIO (allowed in 2, 3 and 6) leaves only mode 3, as I2C2 and the
++ * expander interrupt on GPIO_27 do on the IIoT. GPIO_27 is not connected
++ * on the AIoT: it stays an input with the pad's default pull-down, and
++ * it is only there to lock mode 3.
++ */
++&gpio1 {
++    pinctrl-names = "default";
++    pinctrl-0 = <&pinctrl_aiot_mcu_int>, <&pinctrl_gpio27>;
++    gpio-line-names =
++        "GPIO0", "GPIO1", "GPIO2", "GPIO3",
++        "GPIO4", "GPIO5", "GPIO6", "GPIO7",
++        "UART2_RX", "UART2_TX", "GPIO10", "GPIO11",
++        "UART3_RX", "UART3_TX", "GPIO14", "GPIO15",
++        "GPIO16", "GPIO17", "GPIO18", "GPIO19",
++        "FLASH_EN", "FLASH_TRIG1", "I2C2_SDA", "I2C2_SCL",
++        "GPIO24", "GPIO25", "GPIO26", "NC_MODE3_LOCK",
++        "MCU_INT", "MCU_RES", "UART0_CTS", "UART0_RTS";
++};
++
++&gpio_pca {
++    /* SOM names, plus the AIoT use of lines 4, 12 and 14 */
++    gpio-line-names =
++    "pca_0_WL_REG_ON",
++    "pca_1_BT_REG_ON",
++    "pca_2_ETH_RST",
++    "pca_3_ENET_nINT",
++    "pca_4_CAM_AUD_PWR_EN",
++    "pca_5_QSPI_SEL",
++    "pca_6_NC",
++    "pca_7_CAMERA_RST_N",
++    "pca_8_H_PCIE_PERST_N",
++    "pca_9_H_PCIE_CLKREQ_N",
++    "pca_10_H_PCIE_WAKE_N",
++    "pca_11_PCIE_nCLK_N",
++    "pca_12_LTE_RST#",
++    "pca_13",
++    "pca_14_LTE_PWR",
++    "pca_15";
++
++    /* LTE modem (M.2): power on first, then release reset */
++    lte_pwr {
++        gpio-hog;
++        gpios = <14 GPIO_ACTIVE_HIGH>;
++        output-high;
++        line-name = "pca_14_LTE_PWR";
++    };
++
++    lte_rst {
++        gpio-hog;
++        gpios = <12 GPIO_ACTIVE_HIGH>;
++        output-high;
++        line-name = "pca_12_LTE_RST#";
++    };
++};
++
++&i2c_1 {
++    /*
++     * U11, TAC5111 audio codec (TI driver, CONFIG_SND_SOC_TAC5X1X).
++     * Address 0x50: ADDR to GND (R109).
++     */
++    audio_codec: audio-codec@50 {
++        compatible = "ti,tac5111";
++        reg = <0x50>;
++        #sound-dai-cells = <0>;
++        avdd-supply = <&reg_vdd_vio>;
++        iovdd-supply = <&reg_vdd_vio>;
++
++        /*
++         * GPIO1: PDM data from the microphones (U13, U14), input.
++         * GPIO2: PDM clock to the microphones.
++         * GPO1:  AUDIO_INT, off. It goes to GPIO_19, which is not a GPIO
++         *        in pin mode 3; play and record don't need it.
++         */
++        ti,gpios-func = <1>, <4>, <0>;
++        ti,gpios-drive = <0>, <1>, <0>;
++        /* PDM channels 1 and 2 on GPIO1, channels 3 and 4 off */
++        ti,pdm-input-pins = <1>, <0>;
++        /* GPI1 = AUD_CLK, not connected on the Hailo SOM: the codec runs from BCLK */
++        ti,gpi1-func = <0>;
++        /*
++         * AVDD = 1.8 V: VREF 1.375 V, MICBIAS = VREF (MICBIAS is not
++         * connected). VREF 2.75/2.5 V and MICBIAS = AVDD need AVDD 3.3 V.
++         */
++        ti,vref = <2>;
++        ti,micbias-vg = <0>;
++        ti,gpa-gpio = <0>;
++    };
++
++    carrier_eeprom: eeprom@57 {
++        compatible = "atmel,24c02";
++        reg = <0x57>;
++        pagesize = <16>;
++        read-only;
++    };
++
++    /* U25 */
++    i2c-switch@70 {
++        compatible = "nxp,pca9546";
++        reg = <0x70>;
++        #address-cells = <1>;
++        #size-cells = <0>;
++        reset-gpios = <&gpio0 7 GPIO_ACTIVE_LOW>;
++
++        /* J8, camera 0 (CSI0) */
++        i2c_cam0: i2c@0 {
++            #address-cells = <1>;
++            #size-cells = <0>;
++            reg = <0>;
++        };
++
++        /* J17, camera 1 (CSI1) */
++        i2c_cam1: i2c@1 {
++            #address-cells = <1>;
++            #size-cells = <0>;
++            reg = <1>;
++        };
++    };
++};
++
++/*
++ * Audio: Hailo I2S pads (no pin mux) to the codec. J7-51 SCK = BCLK,
++ * J7-55 WS = FSYNC, J7-53 SDO = DIN, J7-57 SDI = DOUT. The Hailo is the
++ * bit clock and frame master, as on Hailo's SBC (hailo15-sbc.dts).
++ * I2S_SDO is also a boot strap (carrier BOOT_MODE0, switch S1): keep
++ * that switch off.
++ */
++&i2s_cpu_master {
++    status = "okay";
++    /* SCU DMA sample pacing, from hailo15-sbc.dts */
++    rx-sample-pace-pattern-repetitions = <2>;
++    rx-sample-pace = <64 64 64>;
++    rx-sample-cmp-to = "prev-val";
++    tx-sample-offset = <81>;
++    tx-sample-pace = <63>;
++};
++
++&audio_card_master {
++    status = "okay";
++    simple-audio-card,name = "SolidSense-AIoT";
++    simple-audio-card,widgets = "Speaker", "Speaker";
++    /*
++     * The PAM8302 is mono: both amplifier inputs come from OUT1 and both
++     * outputs go to the speaker. An unrouted amplifier input is an
++     * always-on source for DAPM and keeps the amplifier enabled.
++     */
++    simple-audio-card,routing =
++        "Amp INL", "OUT1",
++        "Amp INR", "OUT1",
++        "Speaker", "Amp OUTL",
++        "Speaker", "Amp OUTR";
++    simple-audio-card,aux-devs = <&audio_amp>;
++    simple-audio-card,bitclock-master = <&aiot_i2s_dai>;
++    simple-audio-card,frame-master = <&aiot_i2s_dai>;
++
++    aiot_i2s_dai: simple-audio-card,cpu {
++        sound-dai = <&i2s_cpu_master>;
++    };
++
++    simple-audio-card,codec {
++        sound-dai = <&audio_codec>;
++    };
++};
++
++&hailo_usb3 {
++    /* LTE modem */
++    status = "okay";
++};
++
++&eth {
++    /* No Ethernet on the AIoT: the SOM ETH lines are not connected */
++    status = "disabled";
++};

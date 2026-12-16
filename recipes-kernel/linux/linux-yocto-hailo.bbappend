@@ -19,6 +19,12 @@ SRC_URI:append = " \
     file://0016-spi-advertise-the-QSPI-transfer-size-limit-through-spi-mux.patch \
     file://0017-leds-lp55xx-register-LEDs-with-their-device-tree-node.patch \
     file://0018-hummingboard-iiot-let-the-boot-LED-pattern-settle-on-the-final-colour.patch \
+    file://0019-ASoC-codecs-add-the-TI-TAC5x1x-codec-driver.patch \
+    file://0020-ASoC-tac5x1x-fix-the-build-with-CONFIG_WERROR-and-the-TAC5111-probe.patch \
+    file://0021-ASoC-tac5x1x-set-the-1.8-V-supply-modes-from-the-regulators.patch \
+    file://0022-ASoC-tac5x1x-do-not-cache-the-page-register.patch \
+    file://0023-hailo15-solidrun-add-the-SolidSense-AIoT-device-tree.patch \
+    file://0024-hailo15-solidrun-AIoT-add-the-two-IMX678-cameras.patch \
 "
 
 # defconfig
@@ -29,3 +35,6 @@ SRC_URI:append = " \
 # Hailo's kernel bbappend used to add KERNEL_OVERLAYS to KERNEL_DEVICETREE (removed upstream in v1.9.0).
 # Our U-Boot boots fitImage configuration "conf-hailo_hailo15-sr-som-v1-overlay.dtbo" on SOM rev 1.0.
 KERNEL_DEVICETREE:append = " ${KERNEL_OVERLAYS}"
+
+# SolidSense AIoT carrier DT. Hailo's default (hailo/${MACHINE}.dtb, the IIoT) stays first = fitImage default.
+KERNEL_DEVICETREE:append = " ${LINUX_YOCTO_HAILO_BOARD_VENDOR}/hailo15-solidrun-aiot.dtb"

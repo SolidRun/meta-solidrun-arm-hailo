@@ -1,0 +1,127 @@
+#!/bin/sh
+### BEGIN INIT INFO
+# Provides:          mcu-rtc-time
+# Required-Start:    $local_fs
+# Required-Stop:
+# Default-Start:     2 3 4 5
+# Default-Stop:
+# Short-Description: SolidSense AIoT: system time from the MCU RTC
+### END INIT INFO
+#
+# SolidSense AIoT only (checked from the DT model). Linux has no RTC on
+# this board: it boots with the image date (2018) or the last shutdown time
+# (/etc/timestamp).
+#
+# 1. Read the MCU RTC (I2C1 @0x18, request 0x12 0x06 0x00; the MCU sets the
+#    RTC from GPS). Reply: STATUS, DATA_LEN, YY MM DD hh mm ss (UTC).
+#    Set the system time from it only if the value is sane: STATUS 0x00
+#    (set from GPS), DATA_LEN 6, a valid date, not before MIN_TIME, and
+#    later than the current system time (never move the clock back).
+#    The RTC is only read, never written.
+# 2. If ConnMan has no NTP server list of its own (Timeservers in
+#    /var/lib/connman/settings), add one, so that ConnMan's built-in NTP
+#    corrects the time once there is network. ConnMan has no default
+#    servers. Runs before ConnMan starts (S05); a list set later with
+#    connmanctl is kept.
+#
+# Messages go to the console and the kernel log (dmesg).
+
+DT_MODEL=/proc/device-tree/model
+MCU_ADDR=0x18
+MIN_TIME="2026-01-01 00:00:00"
+CONNMAN_SETTINGS=/var/lib/connman/settings
+NTP_SERVERS="0.pool.ntp.org;1.pool.ntp.org;2.pool.ntp.org;"
+
+log() {
+	echo "mcu-rtc-time: $*"
+	[ -w /dev/kmsg ] && echo "mcu-rtc-time: $*" > /dev/kmsg
+}
+
+is_aiot() {
+	grep -q "SolidSense AIoT" "$DT_MODEL" 2>/dev/null
+}
+
+# Linux bus number of the Hailo I2C1 controller (i2c@105000)
+i2c1_bus() {
+	for a in /sys/class/i2c-adapter/i2c-*; do
+		case "$(readlink -f "$a/of_node" 2>/dev/null)" in
+		*/i2c@105000)
+			echo "${a##*/i2c-}"
+			return 0
+			;;
+		esac
+	done
+	return 1
+}
+
+rtc_to_system_time() {
+	bus=$(i2c1_bus) || { log "I2C1 not found, time unchanged"; return; }
+
+	n=0
+	until reply=$(i2ctransfer -y "$bus" w3@$MCU_ADDR 0x12 0x06 0x00 \
+			r8@$MCU_ADDR 2>/dev/null); do
+		n=$((n + 1))
+		[ $n -ge 3 ] && { log "MCU not answering, time unchanged"; return; }
+		sleep 1
+	done
+
+	set -- $reply
+	if [ $# -ne 8 ] || [ "$1" != 0x00 ] || [ $(($2)) -ne 6 ]; then
+		log "MCU RTC not set from GPS (reply: $reply), time unchanged"
+		return
+	fi
+
+	t=$(printf '20%02d-%02d-%02d %02d:%02d:%02d' \
+		$(($3)) $(($4)) $(($5)) $(($6)) $(($7)) $(($8)))
+	if [ $(($6)) -gt 23 ] || [ $(($7)) -gt 59 ] || [ $(($8)) -gt 59 ] ||
+	   ! rtc=$(date -u -d "$t" +%s 2>/dev/null); then
+		log "MCU RTC value $t is not a valid time, time unchanged"
+		return
+	fi
+
+	if [ "$rtc" -lt "$(date -u -d "$MIN_TIME" +%s)" ]; then
+		log "MCU RTC $t UTC is before $MIN_TIME, time unchanged"
+		return
+	fi
+	if [ "$rtc" -le "$(date -u +%s)" ]; then
+		log "MCU RTC $t UTC is not later than the system time, time unchanged"
+		return
+	fi
+
+	if date -u -s "@$rtc" >/dev/null; then
+		log "system time set from the MCU RTC: $t UTC"
+	else
+		log "setting the system time failed"
+	fi
+}
+
+connman_ntp_servers() {
+	f=$CONNMAN_SETTINGS
+	if [ -f "$f" ] && grep -q '^Timeservers=' "$f"; then
+		return
+	fi
+	mkdir -p "${f%/*}"
+	if [ -f "$f" ] && grep -q '^\[global\]' "$f"; then
+		sed -i "/^\[global\]/a\\
+Timeservers=$NTP_SERVERS" "$f"
+	else
+		printf '[global]\nTimeservers=%s\n' "$NTP_SERVERS" >> "$f"
+	fi
+	log "ConnMan NTP servers set: $NTP_SERVERS"
+}
+
+case "$1" in
+start)
+	is_aiot || exit 0
+	rtc_to_system_time
+	connman_ntp_servers
+	;;
+stop)
+	;;
+*)
+	echo "Usage: $0 {start|stop}" >&2
+	exit 1
+	;;
+esac
+
+exit 0
