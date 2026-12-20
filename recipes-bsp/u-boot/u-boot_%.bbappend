@@ -33,6 +33,8 @@ SRC_URI:append = " \
     file://0030-hailo15-solidrun-restore-the-mmc2_boot-SPL-source-and-tidy-the-SWUpdate-env.patch \
     file://0031-hailo15-solidrun-make-the-EEPROM-based-fitImage-configuration-selection-optional.patch \
     file://0032-hailo15-solidrun-select-the-kernel-DT-from-the-carrier-EEPROM.patch \
+    file://0033-hailo15-solidrun-choose-the-AIoT-DT-when-an-unprogrammed-EEPROM-answers-on-I2C1.patch \
+    file://0034-hailo15-solidrun-boot-the-flashing-ramdisk-with-the-detected-carrier-configuration.patch \
 "
 
 # EEPROM-based fitImage configuration selection (U-Boot patch 0031), on by default, see the machine conf.

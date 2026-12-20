@@ -1,0 +1,75 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: guillermo <guillermo.karsz@solid-run.com>
+Date: Wed, 16 Dec 2026 16:00:00 +0000
+Subject: [PATCH] hailo15-solidrun: boot the flashing ramdisk with the detected
+ carrier configuration
+
+boot_flashing_ramdisk ran a plain "bootm" after wget, which boots the
+fitImage default configuration (the IIoT DT) whatever carrier
+detection selected, so the SolidSense AIoT got the IIoT DT.
+
+Carrier detection (SOM rev 1.1) now also copies its result,
+fit_image_conf, to fit_image_conf_ramdisk, and boot_flashing_ramdisk
+runs "bootm ${far_ram_addr}${fit_image_conf_ramdisk}". On every other
+path (SOM rev 1.0, EEPROM-based selection disabled) the variable is
+deleted, so the ramdisk boots the fitImage default exactly as before.
+wget already loads the image to far_ram_addr, so an empty value is the
+same boot as the plain "bootm" (also the HummingBoard IIoT on SOM
+rev 1.1, whose configuration is the fitImage default).
+
+An environment already saved in flash keeps the old
+boot_flashing_ramdisk until it is updated there.
+---
+ board/hailo/hailo15-solidrun/hailo15_solidrun.c | 10 ++++++++++
+ include/configs/hailo15-solidrun.h              |  2 +-
+ 2 files changed, 11 insertions(+), 1 deletion(-)
+
+diff --git a/board/hailo/hailo15-solidrun/hailo15_solidrun.c b/board/hailo/hailo15-solidrun/hailo15_solidrun.c
+index 9f2ae62f26..343e60a2b8 100644
+--- a/board/hailo/hailo15-solidrun/hailo15_solidrun.c
++++ b/board/hailo/hailo15-solidrun/hailo15_solidrun.c
+@@ -11,6 +11,12 @@
+ // SKU example: SRHA15HWB1D04GE064V10|0/0
+ #define CARRIER_SKU_MAX_SIZE 30
+ #define FIT_CONF_ENV "fit_image_conf"
++/*
++ * fitImage configuration for boot_flashing_ramdisk. Set only on the SOM
++ * rev 1.1 carrier detection path (a copy of fit_image_conf); unset
++ * everywhere else, so the ramdisk boots the fitImage default there.
++ */
++#define FIT_CONF_RAMDISK_ENV "fit_image_conf_ramdisk"
+ 
+ /* '#' in the beginning of the configuration name is a part of bootm syntax */
+ #define FIT_CONF "#conf-hailo_hailo15-solidrun.dtb" // default
+@@ -377,11 +383,15 @@ static void carrier_select(void)
+ 
+ void set_fit_image_configurations(void)
+ {
++    /* Only the SOM rev 1.1 path below sets it; NULL deletes the variable */
++    env_set(FIT_CONF_RAMDISK_ENV, NULL);
++
+ #ifdef CONFIG_SOLIDRUN_EEPROM_DTS
+     /* SOM rev 1.1: carrier detection. SOM rev 1.0: the code below, unchanged. */
+     if (get_som_rev() != 10)
+     {
+         carrier_select();
++        env_set(FIT_CONF_RAMDISK_ENV, env_get(FIT_CONF_ENV));
+         return;
+     }
+ #endif
+diff --git a/include/configs/hailo15-solidrun.h b/include/configs/hailo15-solidrun.h
+index e3aa9c8df7..7c2e906356 100644
+--- a/include/configs/hailo15-solidrun.h
++++ b/include/configs/hailo15-solidrun.h
+@@ -60,7 +60,7 @@
+     "boot_mmc=run bootargs_base bootargs_mmc && run load_fitimage_from_mmc && bootm ${far_ram_addr}${fit_image_conf}\0" \
+     "boot_mmc0=run set_mmc0_device_num && run boot_mmc\0"\
+     "boot_mmc1=run set_mmc1_device_num && run boot_mmc\0"\
+-    "boot_flashing_ramdisk=run bootargs_base bootargs_mmc; wget ${far_ram_addr} ${serverip}/:${flashing_ramdisk_name}; bootm\0" \
++    "boot_flashing_ramdisk=run bootargs_base bootargs_mmc; wget ${far_ram_addr} ${serverip}/:${flashing_ramdisk_name}; bootm ${far_ram_addr}${fit_image_conf_ramdisk}\0" \
+     "update_wic=run download_wic_to_ram && run write_wic_to_mmc\0" \
+     "update_wic_mmc1=run set_mmc1_device_num && run update_wic\0" \
+     "nfsroot=/mnt/hailo15_nfs/\0"\
+-- 
+2.55.0
+
