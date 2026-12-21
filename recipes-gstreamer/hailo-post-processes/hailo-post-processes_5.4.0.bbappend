@@ -5,10 +5,10 @@ do_configure:prepend() {
         ${S}/meson.build
 }
 
-# Hailo (since v1.11, still in v1.12.1) ships TWO recipes that both install to /usr/lib/hailo-post-processes/:
-#   - hailo-post-processes_5.3.0.bb (this recipe, legacy) ~22 unique .so files
+# Hailo (since v1.11, still in v1.13.0) ships TWO recipes that both install to /usr/lib/hailo-post-processes/:
+#   - hailo-post-processes_5.4.0.bb (this recipe, legacy) ~22 unique .so files
 #     PLUS 3 files that overlap with hailo-postprocess-tools
-#   - hailo-postprocess-tools_1.12.1.bb (newer replacement) provides
+#   - hailo-postprocess-tools_1.13.0.bb (newer replacement) provides
 #     4 unique .so files PLUS those same 3 overlapping files
 #
 # We keep BOTH installed (each provides unique libraries needed by demos).

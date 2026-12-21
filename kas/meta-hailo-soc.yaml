@@ -4,7 +4,7 @@ header:
 repos:
   meta-hailo-soc:
     url: https://github.com/hailo-ai/meta-hailo-soc/
-    commit: 84dc3c47b8a9f21cca28c29b753a1018915a671b
+    commit: ec27f7693c4a291c3d983915e9b218a54c42409e
     layers:
       meta-hailo-bsp-examples:
       meta-hailo-bsp:
