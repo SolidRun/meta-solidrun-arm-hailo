@@ -1,6 +1,6 @@
 # Yocto meta-solidrun-arm-hailo repository
 
-This repository hosts a Yocto Project meta-layer for building Linux images for the SolidRun Hailo-15 SOM (HummingBoard Hailo-15). It is based on the Hailo BSP release 1.12.1 (Yocto kirkstone, Linux 5.15.32, HailoRT 5.3.0). Follow the steps below to set up your environment and build images.
+This repository hosts a Yocto Project meta-layer for building Linux images for the SolidRun Hailo-15 SOM (HummingBoard Hailo-15). It is based on the Hailo BSP release 1.13.0 (Yocto kirkstone, Linux 5.15.32, HailoRT 5.4.0). Follow the steps below to set up your environment and build images.
 
 ## Prebuilt images
 Prebuilt images are available [here](https://images.solid-run.com/Hailo/hailo15/meta-solidrun-arm-hailo).
@@ -101,7 +101,7 @@ Before flashing the board, install the Hailo board tools and required dependenci
 
 ### Get the Hailo Board Tools
 
-Download the Hailo Vision Processor Software Package from the [Hailo Developer Zone](https://hailo.ai/developer-zone/software-downloads/). Extract the archive and locate `hailo15_board_tools-<VERSION>.whl`. The version of the board tools must match the BSP version of the image (1.12.1 for this release); the tools are not part of this repository or of the Hailo BSP layers.
+Download the Hailo Vision Processor Software Package from the [Hailo Developer Zone](https://hailo.ai/developer-zone/software-downloads/). Extract the archive and locate `hailo15_board_tools-<VERSION>.whl`. The version of the board tools must match the BSP version of the image (1.13.0 for this release); the tools are not part of this repository or of the Hailo BSP layers.
 
 ### Install Dependencies
 
