@@ -1,0 +1,45 @@
+From 18f470ad77c5ec5953b3972d283c99a5b83c9b3c Mon Sep 17 00:00:00 2001
+From: guillermo <guillermo.karsz@solid-run.com>
+Date: Tue, 22 Dec 2026 11:21:31 +0000
+Subject: [PATCH] drm: hailo: start DPI frames ahead of the DSI frame timing
+
+The DPI frame period was fixed at 10000000 cycles of the DSI system
+clock (60.00 Hz at 600 MHz). The DSI host makes its own frame timing,
+which can run slightly faster: on the HummingBoard IIoT panel it runs
+at 60.42 Hz. The DSI then runs out of pixel data at the end of every
+frame, the video stream often fails to start at boot and the image
+can flicker.
+
+Compute the period from the clock and the mode refresh rate, as the
+old comment describes, and make it 2% shorter so the DPI always stays
+ahead of the DSI.
+---
+ drivers/gpu/drm/hailo/hailo_drv.c | 12 +++++++++---
+ 1 file changed, 9 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/gpu/drm/hailo/hailo_drv.c b/drivers/gpu/drm/hailo/hailo_drv.c
+index 399583549301..2a9e9b23bed3 100644
+--- a/drivers/gpu/drm/hailo/hailo_drv.c
++++ b/drivers/gpu/drm/hailo/hailo_drv.c
+@@ -207,9 +207,15 @@ static void hailo_pipe_enable(struct drm_simple_display_pipe *pipe,
+ 	writel(SW_UPDATE_TIME_RANGE((frame_duration_ns * 2) / 3),
+ 	       priv->regs + DPM_7);
+ 
+-	// frame_cycles = dsi_sys_clk / refresh = 600 MHz / 60 = 10M
+-	writel(10000000, priv->regs + DPM_9);
+-	writel(10000000, priv->regs + HEADER_4);
++	/*
++	 * The DSI host generates its own frame timing, which can be slightly
++	 * faster than the nominal refresh rate. If a DPI frame is longer than
++	 * a DSI frame, the DSI runs out of pixel data at the end of each frame.
++	 * Start DPI frames 2% early so the DPI stays ahead of the DSI.
++	 */
++	frame_cycles -= frame_cycles / 50;
++	writel(frame_cycles, priv->regs + DPM_9);
++	writel(frame_cycles, priv->regs + HEADER_4);
+ 
+ 	writel(CFG_HA_STREAM_START, priv->regs + HA_STREAM_START_EXT_DATA_OUT);
+ 
+-- 
+2.55.0
+
