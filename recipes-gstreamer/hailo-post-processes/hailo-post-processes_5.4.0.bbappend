@@ -13,11 +13,19 @@ do_configure:prepend() {
 #
 # We keep BOTH installed (each provides unique libraries needed by demos).
 # Delete the 3 overlapping files from this legacy package so the newer
-# hailo-postprocess-tools versions are the ones present in the rootfs.
+# hailo-postprocess-tools versions are the ones present in the rootfs
+# (libyolo_hailortpp_post.so is moved to a subfolder, see below).
 do_install:append() {
     rm -f ${D}${libdir}/hailo-post-processes/libocr_post.so
     rm -f ${D}${libdir}/hailo-post-processes/libyolo_post.so
-    rm -f ${D}${libdir}/hailo-post-processes/libyolo_hailortpp_post.so
+
+    # Keep this recipe's libyolo_hailortpp_post.so in a subfolder instead of
+    # deleting it: hailofilter (libgsthailotools) only works with this TAPPAS
+    # build. The hailo-postprocess-tools copy uses another HailoTensor layout
+    # and crashes in hailofilter. Used by sr-detection-demo.
+    install -d ${D}${libdir}/hailo-post-processes/tappas
+    mv ${D}${libdir}/hailo-post-processes/libyolo_hailortpp_post.so \
+        ${D}${libdir}/hailo-post-processes/tappas/
 
     # The gsthailometa header and .pc file are byte-identical copies of what
     # libgsthailotools-dev ships (both recipes build from the same tappas tree).
