@@ -1,0 +1,138 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 SolidRun Ltd.
+#
+# sr-detection-demo: camera object detection on the display.
+# Camera -> YOLOX-S (80 COCO classes) on the Hailo-15 AI accelerator ->
+# boxes drawn on the video -> /dev/fb0.
+
+CAMERA_CONFIG=/etc/imaging/cfg/medialib_configs/gst_example_medialib_config.json
+HEF=/usr/share/sr-detection-demo/yolox_s_leaky.hef
+# The TAPPAS build of this library; the top-level copy does not work with hailofilter.
+POSTPROCESS=/usr/lib/hailo-post-processes/tappas/libyolo_hailortpp_post.so
+FB=/dev/fb0
+FB_SIZE=/sys/class/graphics/fb0/virtual_size
+CONSOLE=/dev/tty1
+
+usage() {
+    cat <<EOF
+Usage: sr-detection-demo [-h]
+
+Shows the camera on the display ($FB) with boxes around detected objects.
+Model: YOLOX-S, 80 object classes (COCO), runs on the Hailo-15 AI accelerator.
+Needs a camera and a display (screen) connected to the board.
+Stop with Ctrl+C.
+Model license and notices: /usr/share/sr-detection-demo/
+EOF
+}
+
+die() {
+    echo "sr-detection-demo: error: $*" >&2
+    exit 1
+}
+
+# Arguments: only -h / --help.
+if [ $# -gt 0 ]; then
+    if [ $# -eq 1 ] && { [ "$1" = "-h" ] || [ "$1" = "--help" ]; }; then
+        usage
+        exit 0
+    fi
+    usage >&2
+    exit 1
+fi
+
+# Check everything before starting the camera.
+[ -c "$FB" ] || die "no display: $FB not found (this demo needs a display, e.g. the HummingBoard IIoT DSI panel)"
+[ -w "$FB" ] || die "cannot write $FB (run as root)"
+for f in "$FB_SIZE" "$CAMERA_CONFIG" "$HEF" "$POSTPROCESS"; do
+    [ -r "$f" ] || die "missing file: $f"
+done
+
+# Display size, e.g. "1024,600".
+size=$(cat "$FB_SIZE")
+case "$size" in
+    [0-9]*,[0-9]*) ;;
+    *) die "unexpected display size '$size' in $FB_SIZE" ;;
+esac
+width=${size%,*}
+height=${size#*,}
+case "$width$height" in
+    *[!0-9]*) die "unexpected display size '$size' in $FB_SIZE" ;;
+esac
+[ "$width" -gt 0 ] && [ "$height" -gt 0 ] || die "unexpected display size '$size' in $FB_SIZE"
+
+# The console cursor would blink on top of the video: hide it. On any exit
+# (also Ctrl+C or kill) restore the console. The console does not redraw the
+# screen by itself, so the last video frame would stay: paint the whole
+# framebuffer black (the write stops at the end of the framebuffer memory),
+# then clear the console text and show the cursor again.
+restore_console() {
+    cat /dev/zero > "$FB" 2>/dev/null
+    if [ -w "$CONSOLE" ]; then
+        printf '\033[H\033[2J\033[?25h' > "$CONSOLE"
+    fi
+}
+trap restore_console EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+if [ -w "$CONSOLE" ]; then
+    printf '\033[?25l' > "$CONSOLE"
+fi
+
+echo "sr-detection-demo: showing the camera on the display (${width}x${height}). Press Ctrl+C to stop."
+echo "sr-detection-demo: the camera and the display must be connected."
+
+# Stream sink0 of the camera configuration is not used. Stream sink1 is scaled
+# to the model input (640x640 RGB). hailofilter without config-path uses the
+# 80 COCO labels. No -e (EOS on Ctrl+C): the camera source does not pass the
+# EOS on, so gst-launch would wait; the display sink needs no clean EOS.
+# gst-launch runs in the background so that this script can bound the stop
+# time (see stop_pipeline). --no-position: on a terminal, gst-launch prints
+# the running time every 100 ms; on the display's own console it would blink
+# on top of the video.
+gst-launch-1.0 --no-position \
+    gsthailovision name=vision config-path="$CAMERA_CONFIG" \
+    vision.sink0 ! queue leaky=downstream max-size-buffers=2 ! fakesink sync=false \
+    vision.sink1 ! queue leaky=downstream max-size-buffers=3 \
+    ! videoscale ! video/x-raw,width=640,height=640 \
+    ! videoconvert n-threads=4 ! video/x-raw,format=RGB \
+    ! queue leaky=no max-size-buffers=5 \
+    ! hailonet hef-path="$HEF" force-writable=true \
+    ! queue leaky=no max-size-buffers=5 \
+    ! hailofilter so-path="$POSTPROCESS" function-name=filter qos=false \
+    ! queue leaky=no max-size-buffers=5 \
+    ! hailooverlay qos=false \
+    ! videoscale ! video/x-raw,width="$width",height="$height" \
+    ! videoconvert n-threads=4 \
+    ! fbdevsink device="$FB" sync=false &
+pid=$!
+
+# On Ctrl+C, gst-launch stops the camera but can then hang while it shuts the
+# pipeline down. Give it STOP_TIMEOUT seconds, then force it to stop. The
+# camera is already stopped at that point, and the next run starts normally.
+STOP_TIMEOUT=5
+stop_pipeline() {
+    trap '' INT TERM
+    # INT: Ctrl+C on the terminal also reached gst-launch, which is stopping.
+    # TERM: only this script got the signal, so ask gst-launch to stop.
+    if [ "$1" = TERM ]; then
+        kill -INT "$pid" 2>/dev/null
+    fi
+    echo "sr-detection-demo: stopping ..."
+    i=0
+    while kill -0 "$pid" 2>/dev/null && [ "$i" -lt "$STOP_TIMEOUT" ]; do
+        sleep 1
+        i=$((i + 1))
+    done
+    if kill -0 "$pid" 2>/dev/null; then
+        echo "sr-detection-demo: the pipeline did not stop within ${STOP_TIMEOUT} s, forcing it to stop"
+        kill -KILL "$pid" 2>/dev/null
+    fi
+    wait "$pid" 2>/dev/null
+}
+trap 'stop_pipeline INT; exit 130' INT
+trap 'stop_pipeline TERM; exit 143' TERM
+
+# Without Ctrl+C (for example an error in the pipeline): pass on its exit code.
+wait "$pid"
+exit $?

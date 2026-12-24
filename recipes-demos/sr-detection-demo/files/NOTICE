@@ -1,0 +1,15 @@
+sr-detection-demo
+=================
+
+yolox_s_leaky.hef
+  Object detection model YOLOX-S (80 COCO object classes), from the YOLOX
+  project by Megvii: https://github.com/Megvii-BaseDetection/YOLOX
+  Copyright (c) 2021-2022 Megvii Inc. All rights reserved.
+  Licensed under the Apache License, Version 2.0. The full license text is
+  in LICENSE.Apache-2.0 in this folder.
+
+  Compiled for the Hailo-15H by Hailo (Hailo Model Zoo v5.4.0, model name
+  yolox_s_leaky): https://github.com/hailo-ai/hailo_model_zoo
+
+sr-detection-demo (the script)
+  Copyright (c) 2026 SolidRun Ltd. MIT license.

@@ -14,6 +14,10 @@ Prebuilt images are available [here](https://images.solid-run.com/Hailo/hailo15/
 
 Both images come with an SWUpdate package (`hailo-update-image`) for updating a board that is already running.
 
+### Object detection demo on the display
+
+The development image includes `sr-detection-demo`. It shows the camera on the display (`/dev/fb0`, for example the HummingBoard IIoT DSI panel) with boxes around detected objects, using the YOLOX-S model (80 COCO object classes) on the Hailo-15. Run `sr-detection-demo` as root and stop it with Ctrl+C. Without a display it stops with an error. The model is Apache-2.0 licensed (YOLOX, Megvii); its license text and notices are in `/usr/share/sr-detection-demo/`.
+
 ## Prerequisites
 
 Ensure Python and `pip` are installed on your system to use `kas`.
