@@ -1,0 +1,536 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Guillermo Karsz <guillermo.karsz@solid-run.com>
+Date: Sun, 27 Dec 2026 14:29:41 +0000
+Subject: [PATCH] usb: xhci: add a Hailo-15 USB 2.0 host driver
+
+---
+ drivers/usb/host/Kconfig        |   8 +
+ drivers/usb/host/Makefile       |   1 +
+ drivers/usb/host/xhci-hailo15.c | 423 ++++++++++++++++++++++++++++++++
+ include/scmi_protocols.h        |  49 ++++
+ 4 files changed, 481 insertions(+)
+ create mode 100644 drivers/usb/host/xhci-hailo15.c
+
+diff --git a/drivers/usb/host/Kconfig b/drivers/usb/host/Kconfig
+index ccecb5a3b0..de58337a2d 100644
+--- a/drivers/usb/host/Kconfig
++++ b/drivers/usb/host/Kconfig
+@@ -114,6 +114,14 @@ config USB_XHCI_BRCM
+ 	  USB controller based on the Broadcom USB3 IP Core.
+ 	  Supports USB2/3 functionality.
+ 
++config USB_XHCI_HAILO15
++	bool "Hailo-15 USB host controller (USB 2.0 only)"
++	depends on ARCH_HAILO && DM_USB && CLK_SCMI && RESET_SCMI
++	help
++	  Enables host mode of the USB controller on the Hailo-15 SoC, for
++	  example to load an image from a USB stick. The USB 3.0 PHY is not
++	  used. The board code has to bind the "xhci_hailo15" driver.
++
+ endif # USB_XHCI_HCD
+ 
+ config USB_EHCI_HCD
+diff --git a/drivers/usb/host/Makefile b/drivers/usb/host/Makefile
+index eb6fe9f6b3..21fddcbcea 100644
+--- a/drivers/usb/host/Makefile
++++ b/drivers/usb/host/Makefile
+@@ -44,6 +44,7 @@ obj-$(CONFIG_USB_EHCI_ZYNQ) += ehci-zynq.o
+ 
+ # xhci
+ obj-$(CONFIG_USB_XHCI_BRCM) += xhci-brcm.o
++obj-$(CONFIG_USB_XHCI_HAILO15) += xhci-hailo15.o
+ obj-$(CONFIG_USB_XHCI_HCD) += xhci.o xhci-mem.o xhci-ring.o
+ obj-$(CONFIG_USB_XHCI_DWC3) += xhci-dwc3.o
+ obj-$(CONFIG_USB_XHCI_DWC3_OF_SIMPLE) += dwc3-of-simple.o
+diff --git a/drivers/usb/host/xhci-hailo15.c b/drivers/usb/host/xhci-hailo15.c
+new file mode 100644
+index 0000000000..6ecda225d2
+--- /dev/null
++++ b/drivers/usb/host/xhci-hailo15.c
+@@ -0,0 +1,423 @@
++// SPDX-License-Identifier: GPL-2.0+
++/*
++ * Hailo-15 USB host (xHCI) driver, USB 2.0 only
++ *
++ * The controller is a Cadence USBSSP (CDNSP, "V2") dual-role core with a
++ * Hailo wrapper. This driver only does what is needed to read a USB stick:
++ * it selects host mode and gives the xHCI part to the generic code. The
++ * USB 3.0 PHY is not touched, so SuperSpeed does not work.
++ *
++ * The sequence and the register values follow the Hailo Linux driver
++ * (drivers/usb/cdns3/cdns3-hailo.c and drd.c).
++ *
++ * There is no device tree node: the board code binds the device. The
++ * addresses and SCMI ids below are fixed in the SoC.
++ */
++
++#include <common.h>
++#include <clk.h>
++#include <dm.h>
++#include <reset.h>
++#include <scmi_agent.h>
++#include <scmi_protocols.h>
++#include <usb.h>
++#include <asm/io.h>
++#include <linux/bitops.h>
++#include <linux/delay.h>
++#include <linux/iopoll.h>
++#include <usb/xhci.h>
++
++/* SCMI ids, see dt-bindings/soc/hailo15_scmi_api.h (HAILO_SOC_HAILO15) */
++#define HAILO15_PD_USB			7
++#define HAILO15_RESET_USB_APB		13
++#define HAILO15_RESET_USB		14
++#define HAILO15_CLK_USB_PCLK		30
++#define HAILO15_CLK_USB_LPM		31
++#define HAILO15_CLK_USB2_REFCLK		32
++#define HAILO15_CLK_USB_ACLK		33
++#define HAILO15_CLK_USB_SOF		34
++
++/* Hailo wrapper */
++#define HAILO15_USB_CONFIG_BASE		0x2a0000
++#define USB_CONFIG_REG			0x00
++#define  MODE_STRAP_MASK		GENMASK(1, 0)
++#define  MODE_STRAP_HOST		0x1
++#define USB_INFO_INTR_MASK		0x1c
++#define USB2_PHY_CONFIG_REG		0x4c
++#define  ISO_IP2SOC			BIT(6)
++#define  VBUS_SELECT			BIT(3)
++
++/* Cadence dual-role registers, CDNSP (V2) layout */
++#define HAILO15_USB_OTG_BASE		0x280000
++#define OTG_DID				0x00
++#define  OTG_CDNSP_DID			0x0004034e
++#define OTG_CMD				0x10
++#define  OTGCMD_HOST_BUS_REQ		BIT(1)
++#define  OTGCMD_OTG_DIS			BIT(3)
++#define  OTGCMD_DEV_BUS_DROP		BIT(8)
++#define  OTGCMD_HOST_BUS_DROP		BIT(9)
++#define  OTGCMD_DEV_POWER_OFF		BIT(11)
++#define  OTGCMD_HOST_POWER_OFF		BIT(12)
++#define OTG_STS				0x14
++#define  OTGSTS_OTG_NRDY		BIT(11)
++#define  OTGSTS_XHCI_READY		BIT(27)
++#define OTG_STATE			0x18
++#define  OTGSTATE_HOST_STATE_MASK	GENMASK(5, 3)
++#define OTG_OVERRIDE			0x3c
++#define  OVERRIDE_OVERCURRENT_SEL	BIT(12)
++#define  OVERRIDE_OVERCURRENT_SFR	BIT(13)
++
++/* xHCI registers */
++#define HAILO15_USB_XHCI_BASE		0x288000
++#define XEC_PRE_REG_250NS		0x21e8	/* 8 timers, SOF clock */
++#define XEC_LPM_PRE_REG_250NS		0x2208	/* 8 timers, LPM clock */
++#define XEC_PRE_REG_MASK		GENMASK(23, 0)
++
++#define XHCI_READY_TIMEOUT_US		100000
++#define HOST_IDLE_TIMEOUT_US		2000000
++
++/* 250 ns, 1 us, 10 us, 100 us, 125 us, 1 ms, 10 ms, 100 ms at 48 MHz */
++static const u32 xec_timers[] = {
++	0xb, 0x2f, 0x1df, 0x12bf, 0x176f, 0xbb7f, 0x752ff, 0x493dff,
++};
++
++/* Same order as in Linux */
++static const unsigned long core_clk_ids[] = {
++	HAILO15_CLK_USB_LPM,
++	HAILO15_CLK_USB2_REFCLK,
++	HAILO15_CLK_USB_SOF,
++	HAILO15_CLK_USB_ACLK,
++};
++
++struct xhci_hailo15_plat {
++	struct udevice *agent;
++	struct reset_ctl rst_apb;
++	struct reset_ctl rst_usb;
++	struct clk pclk;
++	struct clk core_clks[ARRAY_SIZE(core_clk_ids)];
++	bool power_was_on;
++};
++
++#define usb_err(fmt, ...)	printf("hailo15-usb: " fmt "\n", ##__VA_ARGS__)
++
++/*
++ * Debug only. The steps are printed before they run: access to a block without
++ * power or clock can hang the bus, and then the last line names the step.
++ */
++#define usb_step(fmt, ...)	debug("hailo15-usb: " fmt "\n", ##__VA_ARGS__)
++
++static int usb_power_get(struct udevice *agent, u32 *state)
++{
++	struct scmi_power_state_get_in in = {
++		.domain_id = HAILO15_PD_USB,
++	};
++	struct scmi_power_state_get_out out = {
++		.status = SCMI_GENERIC_ERROR,
++	};
++	struct scmi_msg msg = SCMI_MSG_IN(SCMI_PROTOCOL_ID_POWER_DOMAIN,
++					  SCMI_POWER_STATE_GET, in, out);
++	int ret;
++
++	ret = devm_scmi_process_msg(agent, &msg);
++	if (ret) {
++		usb_err("power state read: no valid SCU answer (%d)", ret);
++		return ret;
++	}
++	if (out.status) {
++		usb_err("power state read: refused by the SCU, SCMI status %d",
++			out.status);
++		return -EIO;
++	}
++	*state = out.power_state;
++
++	return 0;
++}
++
++static int usb_power_set(struct udevice *agent, u32 state)
++{
++	struct scmi_power_state_set_in in = {
++		.flags = 0,	/* synchronous */
++		.domain_id = HAILO15_PD_USB,
++		.power_state = state,
++	};
++	struct scmi_power_state_set_out out = {
++		.status = SCMI_GENERIC_ERROR,
++	};
++	struct scmi_msg msg = SCMI_MSG_IN(SCMI_PROTOCOL_ID_POWER_DOMAIN,
++					  SCMI_POWER_STATE_SET, in, out);
++	int ret;
++
++	ret = devm_scmi_process_msg(agent, &msg);
++	if (ret) {
++		usb_err("power state set: no valid SCU answer (%d)", ret);
++		return ret;
++	}
++	if (out.status) {
++		usb_err("power state set: refused by the SCU, SCMI status %d",
++			out.status);
++		return -EIO;
++	}
++
++	return 0;
++}
++
++/* Without a confirmed "on" no USB register may be touched */
++static int usb_power_on(struct xhci_hailo15_plat *plat)
++{
++	u32 state;
++	int ret;
++
++	ret = usb_power_get(plat->agent, &state);
++	if (ret)
++		return ret;
++	usb_step("power state before: 0x%x (%s)", state,
++		 state == SCMI_POWER_STATE_GENERIC_ON ? "on" : "off");
++
++	plat->power_was_on = state == SCMI_POWER_STATE_GENERIC_ON;
++	if (plat->power_was_on)
++		return 0;
++
++	usb_step("power on");
++	ret = usb_power_set(plat->agent, SCMI_POWER_STATE_GENERIC_ON);
++	if (ret)
++		return ret;
++
++	ret = usb_power_get(plat->agent, &state);
++	if (ret)
++		return ret;
++	if (state != SCMI_POWER_STATE_GENERIC_ON) {
++		usb_err("power is still off, state 0x%x", state);
++		return -EIO;
++	}
++
++	return 0;
++}
++
++static void usb_power_off(struct xhci_hailo15_plat *plat)
++{
++	/* Leave the domain as we found it */
++	if (!plat->power_was_on)
++		usb_power_set(plat->agent, SCMI_POWER_STATE_GENERIC_OFF);
++}
++
++static int usb_get_resources(struct xhci_hailo15_plat *plat)
++{
++	struct udevice *clk_dev, *rst_dev;
++	int i, ret;
++
++	ret = uclass_get_device_by_driver(UCLASS_CLK,
++					  DM_DRIVER_GET(scmi_clock), &clk_dev);
++	if (ret) {
++		usb_err("no SCMI clock device (%d)", ret);
++		return ret;
++	}
++	ret = uclass_get_device_by_driver(UCLASS_RESET,
++					  DM_DRIVER_GET(scmi_reset_domain),
++					  &rst_dev);
++	if (ret) {
++		usb_err("no SCMI reset device (%d)", ret);
++		return ret;
++	}
++
++	plat->agent = dev_get_parent(clk_dev);
++	plat->rst_apb.dev = rst_dev;
++	plat->rst_apb.id = HAILO15_RESET_USB_APB;
++	plat->rst_usb.dev = rst_dev;
++	plat->rst_usb.id = HAILO15_RESET_USB;
++	plat->pclk.dev = clk_dev;
++	plat->pclk.id = HAILO15_CLK_USB_PCLK;
++	for (i = 0; i < ARRAY_SIZE(core_clk_ids); i++) {
++		plat->core_clks[i].dev = clk_dev;
++		plat->core_clks[i].id = core_clk_ids[i];
++	}
++
++	return 0;
++}
++
++static void usb_host_strap(void)
++{
++	void __iomem *cfg = (void __iomem *)HAILO15_USB_CONFIG_BASE;
++	u32 phy;
++
++	phy = readl(cfg + USB2_PHY_CONFIG_REG);
++
++	/* Linux writes the same value, without reading the register first */
++	writel((u32)~MODE_STRAP_MASK | MODE_STRAP_HOST, cfg + USB_CONFIG_REG);
++	writel(0, cfg + USB_INFO_INTR_MASK);
++
++	/* Connect the USB 2.0 PHY outputs (isolated after reset) */
++	writel(phy | ISO_IP2SOC | VBUS_SELECT, cfg + USB2_PHY_CONFIG_REG);
++}
++
++static int usb_host_on(void)
++{
++	void __iomem *otg = (void __iomem *)HAILO15_USB_OTG_BASE;
++	u32 val;
++	int ret;
++
++	val = readl(otg + OTG_DID);
++	if (val != OTG_CDNSP_DID) {
++		usb_err("unknown controller id 0x%08x", val);
++		return -EIO;
++	}
++	val = readl(otg + OTG_STS);
++	if (val & OTGSTS_OTG_NRDY) {
++		usb_err("controller not ready, status 0x%08x", val);
++		return -EIO;
++	}
++
++	writel(OTGCMD_HOST_BUS_REQ | OTGCMD_OTG_DIS, otg + OTG_CMD);
++	ret = readl_poll_timeout(otg + OTG_STS, val, val & OTGSTS_XHCI_READY,
++				 XHCI_READY_TIMEOUT_US);
++	if (ret)
++		usb_err("host mode timeout, status 0x%08x", val);
++
++	return ret;
++}
++
++static void usb_host_off(void)
++{
++	void __iomem *otg = (void __iomem *)HAILO15_USB_OTG_BASE;
++	u32 val;
++
++	writel(OTGCMD_HOST_BUS_DROP | OTGCMD_DEV_BUS_DROP |
++	       OTGCMD_DEV_POWER_OFF | OTGCMD_HOST_POWER_OFF, otg + OTG_CMD);
++	if (readl_poll_timeout(otg + OTG_STATE, val,
++			       !(val & OTGSTATE_HOST_STATE_MASK),
++			       HOST_IDLE_TIMEOUT_US))
++		usb_err("host not idle, state 0x%08x", val);
++}
++
++static void usb_xhci_setup(void)
++{
++	void __iomem *otg = (void __iomem *)HAILO15_USB_OTG_BASE;
++	void __iomem *xhci = (void __iomem *)HAILO15_USB_XHCI_BASE;
++	int i;
++
++	for (i = 0; i < ARRAY_SIZE(xec_timers); i++) {
++		clrsetbits_le32(xhci + XEC_PRE_REG_250NS + 4 * i,
++				XEC_PRE_REG_MASK, xec_timers[i]);
++		clrsetbits_le32(xhci + XEC_LPM_PRE_REG_250NS + 4 * i,
++				XEC_PRE_REG_MASK, xec_timers[i]);
++	}
++
++	/* The overcurrent input is not connected on the SOM: report "none" */
++	setbits_le32(otg + OTG_OVERRIDE,
++		     OVERRIDE_OVERCURRENT_SEL | OVERRIDE_OVERCURRENT_SFR);
++}
++
++static int xhci_hailo15_probe(struct udevice *dev)
++{
++	struct xhci_hailo15_plat *plat = dev_get_plat(dev);
++	struct xhci_hccr *hccr = (struct xhci_hccr *)HAILO15_USB_XHCI_BASE;
++	struct xhci_hcor *hcor;
++	int clks_on = 0;
++	int ret;
++
++	ret = usb_get_resources(plat);
++	if (ret)
++		return ret;
++
++	ret = usb_power_on(plat);
++	if (ret)
++		return ret;
++
++	/* The order matters: APB reset and clock, strap, USB reset, clocks */
++	usb_step("release the APB reset, APB clock on");
++	ret = reset_deassert(&plat->rst_apb);
++	if (ret) {
++		usb_err("APB reset failed (%d)", ret);
++		goto err_power;
++	}
++	ret = clk_enable(&plat->pclk);
++	if (ret) {
++		usb_err("APB clock failed (%d)", ret);
++		goto err_rst_apb;
++	}
++
++	usb_step("select host mode (first register access)");
++	usb_host_strap();
++
++	usb_step("release the USB reset, USB clocks on");
++	ret = reset_deassert(&plat->rst_usb);
++	if (ret) {
++		usb_err("USB reset failed (%d)", ret);
++		goto err_pclk;
++	}
++	for (; clks_on < ARRAY_SIZE(core_clk_ids); clks_on++) {
++		ret = clk_enable(&plat->core_clks[clks_on]);
++		if (ret) {
++			usb_err("clock %lu failed (%d)",
++				plat->core_clks[clks_on].id, ret);
++			goto err_clks;
++		}
++	}
++
++	usb_step("start the host controller");
++	ret = usb_host_on();
++	if (ret)
++		goto err_host;
++
++	usb_step("set up xHCI");
++	usb_xhci_setup();
++	hcor = (struct xhci_hcor *)((uintptr_t)hccr +
++			HC_LENGTH(xhci_readl(&hccr->cr_capbase)));
++	ret = xhci_register(dev, hccr, hcor);
++	if (ret) {
++		usb_err("xHCI start failed (%d)", ret);
++		goto err_host;
++	}
++
++	return 0;
++
++err_host:
++	usb_host_off();
++err_clks:
++	while (clks_on--)
++		clk_disable(&plat->core_clks[clks_on]);
++err_pclk:
++	clk_disable(&plat->pclk);
++	reset_assert(&plat->rst_usb);
++err_rst_apb:
++	reset_assert(&plat->rst_apb);
++err_power:
++	usb_power_off(plat);
++
++	return ret;
++}
++
++/*
++ * Runs on "usb stop" and before Linux starts (bootm calls usb_stop()).
++ * Everything goes back to the state before probe.
++ */
++static int xhci_hailo15_remove(struct udevice *dev)
++{
++	struct xhci_hailo15_plat *plat = dev_get_plat(dev);
++	int i, ret;
++
++	usb_step("stop");
++	ret = xhci_deregister(dev);
++
++	usb_host_off();
++	for (i = ARRAY_SIZE(core_clk_ids) - 1; i >= 0; i--)
++		clk_disable(&plat->core_clks[i]);
++	clk_disable(&plat->pclk);
++	reset_assert(&plat->rst_usb);
++	reset_assert(&plat->rst_apb);
++	mdelay(10);
++	usb_power_off(plat);
++	usb_step("stopped");
++
++	return ret;
++}
++
++U_BOOT_DRIVER(xhci_hailo15) = {
++	.name		= "xhci_hailo15",
++	.id		= UCLASS_USB,
++	.probe		= xhci_hailo15_probe,
++	.remove		= xhci_hailo15_remove,
++	.ops		= &xhci_usb_ops,
++	.plat_auto	= sizeof(struct xhci_hailo15_plat),
++	.priv_auto	= sizeof(struct xhci_ctrl),
++	.flags		= DM_FLAG_ALLOC_PRIV_DMA,
++};
+diff --git a/include/scmi_protocols.h b/include/scmi_protocols.h
+index 96233017a9..eff2d2d75a 100644
+--- a/include/scmi_protocols.h
++++ b/include/scmi_protocols.h
+@@ -69,6 +69,55 @@ struct scmi_base_discover_implementation_version_out {
+ 	u32 implementation_version;
+ };
+ 
++/*
++ * SCMI Power Domain Protocol
++ */
++enum scmi_power_domain_message_id {
++	SCMI_POWER_STATE_SET = 0x4,
++	SCMI_POWER_STATE_GET = 0x5,
++};
++
++#define SCMI_POWER_STATE_GENERIC_ON	0
++#define SCMI_POWER_STATE_GENERIC_OFF	BIT(30)
++
++/**
++ * struct scmi_power_state_set_in - Message payload for POWER_STATE_SET command
++ * @flags:		0 for a synchronous request
++ * @domain_id:		SCMI power domain ID
++ * @power_state:	Requested power state
++ */
++struct scmi_power_state_set_in {
++	u32 flags;
++	u32 domain_id;
++	u32 power_state;
++};
++
++/**
++ * struct scmi_power_state_set_out - Response payload for POWER_STATE_SET command
++ * @status:	SCMI command status
++ */
++struct scmi_power_state_set_out {
++	s32 status;
++};
++
++/**
++ * struct scmi_power_state_get_in - Message payload for POWER_STATE_GET command
++ * @domain_id:	SCMI power domain ID
++ */
++struct scmi_power_state_get_in {
++	u32 domain_id;
++};
++
++/**
++ * struct scmi_power_state_get_out - Response payload for POWER_STATE_GET command
++ * @status:		SCMI command status
++ * @power_state:	Current power state
++ */
++struct scmi_power_state_get_out {
++	s32 status;
++	u32 power_state;
++};
++
+ /*
+  * SCMI Clock Protocol
+  */
+-- 
+2.55.0
+

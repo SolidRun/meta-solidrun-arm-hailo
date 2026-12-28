@@ -35,6 +35,11 @@ SRC_URI:append = " \
     file://0032-hailo15-solidrun-select-the-kernel-DT-from-the-carrier-EEPROM.patch \
     file://0033-hailo15-solidrun-choose-the-AIoT-DT-when-an-unprogrammed-EEPROM-answers-on-I2C1.patch \
     file://0034-hailo15-solidrun-boot-the-flashing-ramdisk-with-the-detected-carrier-configuration.patch \
+    file://0035-usb-xhci-flush-the-input-control-context-before-Address-Device.patch \
+    file://0036-usb-xhci-do-not-free-the-private-data-when-xhci_register-fails.patch \
+    file://0037-usb-xhci-return-an-error-on-failed-transfers-instead-of-crashing-based-on-v2024.01.patch \
+    file://0038-usb-xhci-add-a-Hailo-15-USB-2.0-host-driver.patch \
+    file://0039-hailo15-solidrun-add-a-Boot-from-USB-menu-entry.patch \
 "
 
 # EEPROM-based fitImage configuration selection (U-Boot patch 0031), on by default, see the machine conf.
