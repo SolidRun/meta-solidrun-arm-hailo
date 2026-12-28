@@ -1,0 +1,25 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Guillermo Karsz <guillermo.karsz@solid-run.com>
+Date: Sun, 27 Dec 2026 14:29:41 +0000
+Subject: [PATCH] usb: xhci: do not free the private data when xhci_register
+ fails
+
+---
+ drivers/usb/host/xhci.c | 1 -
+ 1 file changed, 1 deletion(-)
+
+diff --git a/drivers/usb/host/xhci.c b/drivers/usb/host/xhci.c
+index 2f3ee19d20..7271061840 100644
+--- a/drivers/usb/host/xhci.c
++++ b/drivers/usb/host/xhci.c
+@@ -1524,7 +1524,6 @@ int xhci_register(struct udevice *dev, struct xhci_hccr *hccr,
+ 
+ 	return 0;
+ err:
+-	free(ctrl);
+ 	debug("%s: failed, ret=%d\n", __func__, ret);
+ 	return ret;
+ }
+-- 
+2.55.0
+

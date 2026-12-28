@@ -1,0 +1,476 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Guillermo Karsz <guillermo.karsz@solid-run.com>
+Date: Sun, 27 Dec 2026 14:29:41 +0000
+Subject: [PATCH] hailo15-solidrun: add a Boot from USB menu entry
+
+---
+ board/hailo/hailo15-solidrun/Makefile         |   3 +
+ .../hailo/hailo15-solidrun/hailo15_solidrun.c |  31 ++
+ board/hailo/hailo15-solidrun/usb_boot.c       | 352 ++++++++++++++++++
+ board/hailo/hailo15-solidrun/usb_boot.h       |   8 +
+ configs/hailo15_solidrun_defconfig            |   7 +
+ 5 files changed, 401 insertions(+)
+ create mode 100644 board/hailo/hailo15-solidrun/usb_boot.c
+ create mode 100644 board/hailo/hailo15-solidrun/usb_boot.h
+
+diff --git a/board/hailo/hailo15-solidrun/Makefile b/board/hailo/hailo15-solidrun/Makefile
+index da08fe5de1..ef774739fe 100644
+--- a/board/hailo/hailo15-solidrun/Makefile
++++ b/board/hailo/hailo15-solidrun/Makefile
+@@ -2,3 +2,6 @@
+ 
+ obj-$(CONFIG_TARGET_HAILO15_SOLIDRUN) += hailo15_solidrun.o
+ obj-$(CONFIG_SOLIDRUN_EEPROM_DTS) += carrier_tlv.o
++ifndef CONFIG_SPL_BUILD
++obj-$(CONFIG_USB_XHCI_HAILO15) += usb_boot.o
++endif
+diff --git a/board/hailo/hailo15-solidrun/hailo15_solidrun.c b/board/hailo/hailo15-solidrun/hailo15_solidrun.c
+index 343e60a2b8..a7ddd3d3d2 100644
+--- a/board/hailo/hailo15-solidrun/hailo15_solidrun.c
++++ b/board/hailo/hailo15-solidrun/hailo15_solidrun.c
+@@ -1,5 +1,6 @@
+ #include <common.h>
+ #include <dm/lists.h>
++#include <dm/root.h>
+ #include <dm/uclass.h>
+ #include <env.h>
+ #include <i2c.h>
+@@ -7,6 +8,7 @@
+ #include <tlv_eeprom.h>
+ 
+ #include "carrier_tlv.h"
++#include "usb_boot.h"
+ 
+ // SKU example: SRHA15HWB1D04GE064V10|0/0
+ #define CARRIER_SKU_MAX_SIZE 30
+@@ -435,7 +437,36 @@ void set_mac_addr(void)
+     }
+ }
+ 
++#if defined(CONFIG_SOLIDRUN_EEPROM_DTS) && defined(CONFIG_USB_XHCI_HAILO15)
++/*
++ * SOM rev 1.1 only: make the USB host port known to "usb start". This
++ * touches no hardware; the controller starts with "usb start". It is bound
++ * here and not in the device tree because U-Boot's device tree is in the
++ * QSPI flash: this way a new U-Boot on the eMMC is enough to get USB.
++ */
++static void bind_usb_host(void)
++{
++    struct udevice *dev;
++    int ret;
++
++    if (get_som_rev() == 10)
++        return;
++
++    ret = device_bind_driver(dm_root(), "xhci_hailo15", "usb@288000", &dev);
++    if (ret) {
++        printf("USB host not available (%d)\n", ret);
++        return;
++    }
++#ifndef CONFIG_SPL_BUILD
++    usb_boot_add_menu_entry();
++#endif
++}
++#else
++static inline void bind_usb_host(void) {}
++#endif
++
+ int board_late_init(void) {
+     set_fit_image_configurations();
++    bind_usb_host();
+     return 0;
+ }
+\ No newline at end of file
+diff --git a/board/hailo/hailo15-solidrun/usb_boot.c b/board/hailo/hailo15-solidrun/usb_boot.c
+new file mode 100644
+index 0000000000..33f00840f3
+--- /dev/null
++++ b/board/hailo/hailo15-solidrun/usb_boot.c
+@@ -0,0 +1,352 @@
++// SPDX-License-Identifier: GPL-2.0+
++/*
++ * "Boot from USB" menu entry (command "boot_usb")
++ *
++ * Looks at every USB storage device and boots the first match:
++ * 1. the flashing ramdisk fitImage (${flashing_ramdisk_name}). It runs from
++ *    RAM.
++ * 2. a normal image (.wic): "fitImage" on a FAT partition, followed by an
++ *    ext4 root partition. Linux runs from the USB storage device.
++ *
++ * Linux never gets a root= on the eMMC. An image on the USB storage device and
++ * the same image on the eMMC have identical UUIDs, and /etc/fstab mounts /boot
++ * by UUID. So for a normal image the eMMC is disabled in the device tree that
++ * Linux gets (RAM copy, after the signature check).
++ */
++
++#include <common.h>
++#include <blk.h>
++#include <bootm.h>
++#include <command.h>
++#include <console.h>
++#include <env.h>
++#include <fdt_support.h>
++#include <fs.h>
++#include <memalign.h>
++#include <part.h>
++#include <usb.h>
++#include <watchdog.h>
++#include <asm/unaligned.h>
++#include <linux/delay.h>
++#include <linux/sizes.h>
++
++#include "usb_boot.h"
++
++#ifndef CONFIG_OF_BOARD_SETUP
++#error "CONFIG_OF_BOARD_SETUP is needed to hide the eMMC from Linux"
++#endif
++
++#define MENU_ENTRY		"Boot from USB=boot_usb menu"
++#define MENU_MAX		99
++#define NORMAL_IMAGE_NAME	"fitImage"
++#define EMMC_NODE_NAME		"sdio1@78001000"
++
++#define LOAD_ADDR		0x85000000UL
++#define MAX_IMAGE_SIZE		SZ_512M
++#define MAX_PARTS		8
++#define MENU_WAIT_MS		10000
++
++#define EXT_MAGIC_BLOCK		2	/* superblock is at byte 1024 */
++#define EXT_MAGIC_OFFSET	56
++#define EXT_MAGIC		0xef53
++
++struct usb_image {
++	const char *name;
++	char dev_part[16];
++	loff_t size;
++	bool ramdisk;
++	char root_uuid[UUID_STR_LEN + 1];
++};
++
++static bool hide_emmc;
++
++/* Called by bootm for every Linux boot. Changes nothing unless boot_usb asks */
++int ft_board_setup(void *blob, struct bd_info *bd)
++{
++	const char *name;
++	int node, ret;
++
++	if (!hide_emmc)
++		return 0;
++
++	for (node = fdt_next_node(blob, -1, NULL); node >= 0;
++	     node = fdt_next_node(blob, node, NULL)) {
++		name = fdt_get_name(blob, node, NULL);
++		if (name && !strcmp(name, EMMC_NODE_NAME))
++			break;
++	}
++	if (node < 0)
++		return node;
++
++	ret = fdt_setprop_string(blob, node, "status", "disabled");
++	if (!ret)
++		printf("Running from USB: eMMC is hidden. To flash the eMMC, use the flashing ramdisk.\n");
++
++	return ret;
++}
++
++/* Size of a file on a FAT partition, 0 if it is not there */
++static loff_t file_size(const char *dev_part, const char *name)
++{
++	loff_t size = 0;
++
++	/* Every fs_ call closes the file system again */
++	if (fs_set_blk_dev("usb", dev_part, FS_TYPE_FAT))
++		return 0;
++	if (fs_size(name, &size))
++		return 0;
++
++	return size;
++}
++
++static bool is_ext_partition(struct blk_desc *desc, struct disk_partition *info)
++{
++	ALLOC_CACHE_ALIGN_BUFFER(u8, buf, SZ_4K);
++
++	if (desc->blksz != 512 || info->size <= EXT_MAGIC_BLOCK)
++		return false;
++	if (blk_dread(desc, info->start + EXT_MAGIC_BLOCK, 1, buf) != 1)
++		return false;
++
++	return get_unaligned_le16(buf + EXT_MAGIC_OFFSET) == EXT_MAGIC;
++}
++
++/* Look for the ramdisk image or a normal image on one storage device */
++static bool find_on_device(struct blk_desc *desc, bool ramdisk,
++			   struct usb_image *img)
++{
++	struct disk_partition info;
++	bool has_parts = false;
++	int part;
++
++	for (part = 1; part <= MAX_PARTS; part++) {
++		if (part_get_info(desc, part, &info))
++			continue;
++		has_parts = true;
++
++		snprintf(img->dev_part, sizeof(img->dev_part), "%x:%x",
++			 desc->devnum, part);
++		img->size = file_size(img->dev_part, img->name);
++		if (!img->size)
++			continue;
++		if (ramdisk)
++			return true;
++
++		/* The root partition comes directly after the boot partition */
++		if (part_get_info(desc, part + 1, &info) || !info.uuid[0] ||
++		    !is_ext_partition(desc, &info))
++			continue;
++		strlcpy(img->root_uuid, info.uuid, sizeof(img->root_uuid));
++		return true;
++	}
++
++	/* A stick without a partition table can only hold the ramdisk image */
++	if (has_parts || !ramdisk)
++		return false;
++	snprintf(img->dev_part, sizeof(img->dev_part), "%x:0", desc->devnum);
++	img->size = file_size(img->dev_part, img->name);
++
++	return img->size != 0;
++}
++
++static bool find_image(bool ramdisk, const char *name, struct usb_image *img)
++{
++	struct blk_desc *desc;
++	int i;
++
++	memset(img, 0, sizeof(*img));
++	img->ramdisk = ramdisk;
++	img->name = name;
++
++	for (i = 0; i < USB_MAX_STOR_DEV; i++) {
++		desc = blk_get_devnum_by_type(IF_TYPE_USB, i);
++		if (!desc || desc->type == DEV_TYPE_UNKNOWN || !desc->lba)
++			continue;
++		if (find_on_device(desc, ramdisk, img))
++			return true;
++	}
++
++	return false;
++}
++
++static int load_image(const struct usb_image *img)
++{
++	char cmd[160];
++	int ret;
++
++	if (img->size > MAX_IMAGE_SIZE) {
++		printf("USB boot: the file is too big\n");
++		return -EFBIG;
++	}
++
++	/* An old image in RAM must not be started after a failed load */
++	memset((void *)LOAD_ADDR, 0, SZ_4K);
++	env_set("filesize", NULL);
++
++	ret = snprintf(cmd, sizeof(cmd), "fatload usb %s %lx %s",
++		       img->dev_part, LOAD_ADDR, img->name);
++	if (ret >= sizeof(cmd))
++		return -EINVAL;
++	if (run_command(cmd, 0) ||
++	    env_get_hex("filesize", 0) != (ulong)img->size) {
++		memset((void *)LOAD_ADDR, 0, SZ_4K);
++		printf("USB boot: loading failed\n");
++		return -EIO;
++	}
++
++	return 0;
++}
++
++static int set_bootargs(const struct usb_image *img)
++{
++	char args[512];
++	const char *base;
++	int ret;
++
++	if (run_command("run bootargs_base", 0))
++		return -EINVAL;
++	base = env_get("bootargs");
++	if (!base || strstr(base, "root=")) {
++		printf("USB boot: unexpected bootargs\n");
++		return -EINVAL;
++	}
++
++	if (img->ramdisk)
++		ret = snprintf(args, sizeof(args), "%s root=/dev/ram0", base);
++	else
++		ret = snprintf(args, sizeof(args), "%s root=PARTUUID=%s", base,
++			       img->root_uuid);
++	if (ret >= sizeof(args))
++		return -EINVAL;
++
++	return env_set("bootargs", args);
++}
++
++/* Returns only when the boot failed */
++static void boot_image(const struct usb_image *img)
++{
++	const char *conf;
++	char cmd[160];
++	int ret;
++
++	conf = env_get(img->ramdisk ? "fit_image_conf_ramdisk" :
++				      "fit_image_conf");
++	ret = snprintf(cmd, sizeof(cmd), "bootm %lx%s", LOAD_ADDR,
++		       conf ? conf : "");
++	if (ret >= sizeof(cmd))
++		return;
++
++	/* This variable makes bootm skip ft_board_setup() */
++	if (!img->ramdisk && env_get("skip_board_fixup")) {
++		printf("USB boot: delete the variable skip_board_fixup first\n");
++		return;
++	}
++
++	/* bootm checks the signature and stops USB before Linux starts */
++	hide_emmc = !img->ramdisk;
++	run_command(cmd, 0);
++	hide_emmc = false;
++	memset((void *)LOAD_ADDR, 0, SZ_4K);
++	printf("USB boot: the image was not started\n");
++}
++
++static void boot_usb(void)
++{
++	const char *ramdisk_name = env_get("flashing_ramdisk_name");
++	struct usb_image img;
++	bool found;
++
++	usb_stop();
++	if (usb_init() || usb_stor_scan(1)) {
++		printf("USB boot: no USB storage device found\n");
++		return;
++	}
++
++	found = ramdisk_name && find_image(true, ramdisk_name, &img);
++	if (!found)
++		found = find_image(false, NORMAL_IMAGE_NAME, &img);
++	if (!found) {
++		printf("USB boot: no bootable image found. Expected one of:\n");
++		printf("  - the file %s on a FAT partition\n",
++		       ramdisk_name ? ramdisk_name : "(name not set)");
++		printf("  - a normal image (.wic) written to the USB storage device\n");
++		return;
++	}
++
++	printf("USB boot: found %s on usb %s, %lld bytes\n", img.name,
++	       img.dev_part, img.size);
++	if (img.ramdisk)
++		printf("USB boot: loading the flashing ramdisk, do not remove the USB stick\n");
++	else
++		printf("USB boot: starting Linux from the USB storage device, root partition %s\n",
++		       img.root_uuid);
++
++	if (set_bootargs(&img) || load_image(&img))
++		return;
++	boot_image(&img);
++}
++
++/* The menu clears the screen, so leave time to read the message */
++static void wait_for_key(void)
++{
++	ulong start = get_timer(0);
++
++	printf("Press a key to go back to the menu\n");
++	while (get_timer(start) < MENU_WAIT_MS) {
++		if (tstc()) {
++			getchar();
++			break;
++		}
++		WATCHDOG_RESET();
++		mdelay(10);
++	}
++}
++
++static int do_boot_usb(struct cmd_tbl *cmdtp, int flag, int argc,
++		       char *const argv[])
++{
++	bool menu = argc == 2 && !strcmp(argv[1], "menu");
++
++	if (argc > 1 && !menu)
++		return CMD_RET_USAGE;
++
++	boot_usb();
++
++	/* Still here: something failed */
++	usb_stop();
++	if (menu) {
++		wait_for_key();
++		/* -1: no countdown, nothing starts without a key */
++		run_command("bootmenu -1", 0);
++	}
++
++	return CMD_RET_FAILURE;
++}
++
++U_BOOT_CMD(boot_usb, 2, 0, do_boot_usb,
++	   "boot the flashing ramdisk or a normal image from USB storage",
++	   "[menu]\n"
++	   "    menu - show the boot menu again if nothing was started"
++);
++
++/*
++ * The entry is added at every boot, in RAM, and not in the default
++ * environment. This way boards with an older saved environment get it too.
++ */
++void usb_boot_add_menu_entry(void)
++{
++	char name[16];
++	const char *entry;
++	int i;
++
++	for (i = 0; i < MENU_MAX; i++) {
++		snprintf(name, sizeof(name), "bootmenu_%d", i);
++		entry = env_get(name);
++		if (!entry) {
++			env_set(name, MENU_ENTRY);
++			return;
++		}
++		if (!strcmp(entry, MENU_ENTRY))
++			return;
++	}
++}
+diff --git a/board/hailo/hailo15-solidrun/usb_boot.h b/board/hailo/hailo15-solidrun/usb_boot.h
+new file mode 100644
+index 0000000000..7d1d14855c
+--- /dev/null
++++ b/board/hailo/hailo15-solidrun/usb_boot.h
+@@ -0,0 +1,8 @@
++/* SPDX-License-Identifier: GPL-2.0+ */
++#ifndef __SOLIDRUN_USB_BOOT_H
++#define __SOLIDRUN_USB_BOOT_H
++
++/* Add "Boot from USB" to the boot menu, after the existing entries */
++void usb_boot_add_menu_entry(void);
++
++#endif
+diff --git a/configs/hailo15_solidrun_defconfig b/configs/hailo15_solidrun_defconfig
+index 4bf95d5229..3231732912 100644
+--- a/configs/hailo15_solidrun_defconfig
++++ b/configs/hailo15_solidrun_defconfig
+@@ -26,6 +26,13 @@ CONFIG_PROT_TCP=y
+ CONFIG_PROT_TCP_SACK=y
+ CONFIG_CMD_WGET=y
+ 
++CONFIG_USB=y
++CONFIG_USB_XHCI_HCD=y
++CONFIG_USB_XHCI_HAILO15=y
++CONFIG_USB_STORAGE=y
++CONFIG_CMD_USB=y
++CONFIG_OF_BOARD_SETUP=y
++
+ CONFIG_CMD_ERASEENV=y
+ CONFIG_BOARD_LATE_INIT=y
+ 
+-- 
+2.55.0
+
